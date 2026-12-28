@@ -26,3 +26,20 @@ The last check needs Python Playwright and Chromium. Install with
 Inspect `target/editor.png` for layout regressions. Include engine tests for DSP
 changes, browser checks for interactions and measurements for performance work.
 Report which devices and operating systems you actually tested.
+
+## Native checks
+
+Follow the desktop prerequisites in the README. The workspace tests include
+synthetic egui input and device-independent audio conversion. Also run
+
+```sh
+cargo build --release
+cargo run --release -p oxyloops-song --example render_timing
+cargo run --release -- --screenshot target/studio.png
+```
+
+Use a fresh output path for screenshots. On headless Linux use
+`xvfb-run -a -s '-screen 0 1440x960x24' target/release/oxyloops --screenshot target/studio.png`.
+Capture mode disables audio device initialization. With a configured output,
+`cargo test -p oxyloops-desktop device_smoke_test -- --ignored` verifies
+callback progress with a silent buffer. Physical listening tests are separate.

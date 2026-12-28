@@ -25,3 +25,14 @@ separately before starting. No circumvention or proprietary project fixtures.
   screenshot was used.
 - Engine tests check timing, tail wrapping, silence, determinism and WAV size.
   Browser tests exercise the editing and export workflow.
+
+## Native arranger
+
+The maintainer supplied a workstation screenshot to explain the need for
+parallel parts, timeline clips, pitched notes and automation. No image data,
+third-party implementation, artwork, preset, music or proprietary format was
+imported. The native UI extends the existing OxyLoops color system and uses
+a lane-based editor with linked banks. Bass and keys use original harmonic
+oscillators. The shell uses egui's default font bundle (including Ubuntu Font
+Licence and OFL assets) and CPAL for device access. Preserve applicable notices
+when distributing binaries. See RFC 0002 and the song and editor tests.

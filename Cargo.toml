@@ -1,6 +1,7 @@
 [workspace]
-members = ["crates/engine", "crates/web"]
+members = ["crates/engine", "crates/web", "crates/song", "crates/desktop"]
 resolver = "3"
+default-members = ["crates/desktop"]
 
 [workspace.package]
 version = "0.1.0"

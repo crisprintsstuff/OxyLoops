@@ -100,12 +100,28 @@ pub fn render(bpm: u16, swing: u8, tracks: &[Track; VOICES]) -> Vec<f32> {
 }
 
 pub fn wav(samples: &[f32]) -> Vec<u8> {
-    let bytes = u32::try_from(samples.len() * 2).expect("one bar fits in RIFF");
+    pcm(samples, 1)
+}
+
+/// Interleaved left and right samples, one pair per frame.
+pub fn stereo_wav(samples: &[f32]) -> Vec<u8> {
+    assert!(samples.len().is_multiple_of(2));
+    pcm(samples, 2)
+}
+
+fn pcm(samples: &[f32], channels: u32) -> Vec<u8> {
+    let bytes = u32::try_from(samples.len() * 2).expect("bounded project fits in RIFF");
     let mut out = Vec::with_capacity(44 + bytes as usize);
     out.extend(b"RIFF");
     out.extend((36 + bytes).to_le_bytes());
     out.extend(b"WAVEfmt ");
-    for n in [16, 0x00010001, RATE as u32, 2 * RATE as u32, 0x00100002] {
+    for n in [
+        16,
+        (channels << 16) | 1,
+        RATE as u32,
+        2 * channels * RATE as u32,
+        0x00100000 | (channels * 2),
+    ] {
         out.extend(n.to_le_bytes());
     }
     out.extend(b"data");
