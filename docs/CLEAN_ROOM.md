@@ -36,3 +36,12 @@ a lane-based editor with linked banks. Bass and keys use original harmonic
 oscillators. The shell uses egui's default font bundle (including Ubuntu Font
 Licence and OFL assets) and CPAL for device access. Preserve applicable notices
 when distributing binaries. See RFC 0002 and the song and editor tests.
+
+## Sampler and mixer
+
+The feature request and RFC 0003 informed the workflow. The wave overview,
+controls, faders and meters were implemented directly with egui geometry.
+The file reader uses the [hound 3.5.1 public API](https://docs.rs/hound/3.5.1/hound/)
+(Apache-2.0) and project storage uses
+[base64 0.22.1](https://docs.rs/base64/0.22.1/base64/) (MIT or Apache-2.0).
+Tests generate PCM and float buffers locally. No recordings are bundled.

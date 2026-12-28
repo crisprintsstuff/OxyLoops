@@ -25,3 +25,10 @@ Use feature branches and leave merging to a maintainer.
 - Review RFC 0002. Inspect a fresh native screenshot and run the desktop
   interaction tests with each UI change. Measure DSP work with the render_timing
   example. Document what ran and distinguish simulated from physical devices.
+
+## Sample projects
+
+Read RFC 0003 before editing the sampler or mixer. Keep source audio immutable
+and shared across history entries. Preserve support for v1, v2 and v3 files.
+Never resolve sample paths from a project. Use generated test inputs and
+keep private recordings out of source, test fixtures and screenshots.

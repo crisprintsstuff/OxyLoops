@@ -3,6 +3,8 @@ use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
 use std::{array, f32::consts::TAU};
 
+mod sample;
+pub use sample::Sample;
 pub const LANES: usize = 8;
 pub const BARS: usize = 32;
 pub const BANKS: usize = 4;
@@ -69,6 +71,8 @@ impl Envelope {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Lane {
     #[serde(default)]
+    pub sample: Option<Sample>,
+    #[serde(default)]
     pub volume: Envelope,
     pub level: u8,
     pub pan: i8,
@@ -84,6 +88,7 @@ impl Default for Lane {
         let mut clips = [None; BARS];
         clips[0] = Some(0);
         Self {
+            sample: None,
             volume: Envelope::default(),
             level: 80,
             pan: 0,
@@ -100,15 +105,21 @@ impl Default for Lane {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Song {
     version: u8,
+    #[serde(default = "unity")]
+    pub master: u8,
     pub bpm: u16,
     pub swing: u8,
     pub bars: usize,
     pub lanes: [Lane; LANES],
 }
+fn unity() -> u8 {
+    100
+}
 impl Default for Song {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
+            master: 100,
             bpm: 120,
             swing: 0,
             bars: 1,
@@ -166,7 +177,11 @@ impl Song {
                 }
                 song
             }
-            Some(2) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+            Some(2 | 3) => {
+                let mut parsed: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                parsed.version = 3;
+                parsed
+            }
             _ => return Err("Unsupported OxyLoops project version".into()),
         };
         song.validate()?;
@@ -174,10 +189,17 @@ impl Song {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !(40..=240).contains(&self.bpm) || self.swing > 75 || !(1..=BARS).contains(&self.bars) {
+        if self.master > 100
+            || !(40..=240).contains(&self.bpm)
+            || self.swing > 75
+            || !(1..=BARS).contains(&self.bars)
+        {
             return Err("Invalid timing or song length".into());
         }
         for (index, lane) in self.lanes.iter().enumerate() {
+            if let Some(sample) = &lane.sample {
+                sample.validate()?;
+            }
             if lane.volume.start > 100
                 || lane.volume.ends.iter().any(|v| *v > 100)
                 || lane.level > 100
@@ -218,22 +240,69 @@ impl Song {
         !l.mute && l.level > 0 && (l.solo || !self.lanes.iter().any(|t| t.solo))
     }
 
-    /// Short, centered one-shot for stopped keyboard and step previews.
-    pub fn preview(&self, index: usize, pitch: u8) -> Vec<f32> {
+    /// Stopped audition bypasses lane and mixer settings.
+    pub fn preview(&self, index: usize, pitch: u8) -> Vec<[f32; 2]> {
         let lane = &self.lanes[index];
-        if index < VOICES {
+        if let Some(source) = &lane.sample {
+            return source.play(i32::from(lane.tune) + i32::from(pitch), usize::MAX);
+        }
+        let mono = if index < VOICES {
             hit(index, lane.tune, lane.decay)
         } else {
             tone(index, pitch, lane, RATE / 3)
-        }
+        };
+        mono.into_iter().map(|s| [s, s]).collect()
     }
 
-    /// None plays the timeline. Some(bank) auditions that bank across every lane.
+    fn phrase(
+        &self,
+        index: usize,
+        notes: &[Note],
+        bar: usize,
+        drum: Option<&[[f32; 2]]>,
+    ) -> Vec<[f32; 2]> {
+        let lane = &self.lanes[index];
+
+        let mut samples = Vec::new();
+        for note in notes {
+            let start = onset(bar, note.step as usize, self.swing);
+            let end = onset(bar, (note.step + note.length) as usize, self.swing);
+            let pitched;
+            let sound = if let Some(d) = drum {
+                d
+            } else {
+                pitched = if let Some(source) = &lane.sample {
+                    source.play(i32::from(lane.tune) + i32::from(note.pitch), end - start)
+                } else {
+                    tone(index, note.pitch, lane, end - start)
+                        .into_iter()
+                        .map(|s| [s, s])
+                        .collect()
+                };
+                &pitched
+            };
+            samples.resize(samples.len().max(start + sound.len()), [0.; 2]);
+            let gain = f32::from(note.velocity) * f32::from(lane.level) / 10000.;
+            for (dst, s) in samples[start..].iter_mut().zip(sound) {
+                dst[0] += gain * s[0];
+                dst[1] += gain * s[1];
+            }
+        }
+        samples
+    }
+
     pub fn render(&self, bank: Option<usize>) -> Vec<f32> {
+        self.mix(bank).samples
+    }
+
+    /// Meter windows use the same sample positions as the rendered transport.
+    pub fn mix(&self, bank: Option<usize>) -> Mix {
         let count = if bank.is_some() { 1 } else { self.bars };
         let bar = frames(self.bpm);
         let len = bar * count;
         let mut mix = vec![0f32; len * 2];
+        let mut meters = vec![[[0f32; 2]; LANES + 1]; len.div_ceil(WINDOW)];
+        let mut buffer = vec![[0f32; 2]; bar];
         for (index, lane) in self.lanes.iter().enumerate() {
             if !self.audible(index) {
                 continue;
@@ -241,8 +310,9 @@ impl Song {
             let automate = bank.is_none() && lane.volume != Envelope::default();
             let pan = f32::from(lane.pan) / 100.;
             let gains = [1. - pan.max(0.), 1. + pan.min(0.)];
-            // Render each distinct phrase once. Tails can cross a bar boundary.
-            let mut cache: [Option<Vec<f32>>; BANKS] = Default::default();
+            let mut cache: [Option<Vec<[f32; 2]>>; BANKS] = Default::default();
+            let mut drum = None;
+            let mut spans = vec![Vec::new(); count];
             for b in 0..count {
                 let Some(id) = bank.or(lane.clips[b]) else {
                     continue;
@@ -252,43 +322,84 @@ impl Song {
                     continue;
                 }
                 let phrase = cache[id].get_or_insert_with(|| {
-                    let mut samples = vec![0f32; bar];
-                    let drum = (index < VOICES).then(|| hit(index, lane.tune, lane.decay));
-                    for note in notes {
-                        let start = onset(bar, note.step as usize, self.swing);
-                        let end = onset(bar, (note.step + note.length) as usize, self.swing);
-                        let synth;
-                        let sound = if let Some(ref d) = drum {
-                            d
+                    let one_shot = if index < VOICES {
+                        Some(
+                            drum.get_or_insert_with(|| self.preview(index, 0))
+                                .as_slice(),
+                        )
+                    } else {
+                        None
+                    };
+                    self.phrase(index, notes, bar, one_shot)
+                });
+                // Index phrase slices by destination bar, including tails that wrap.
+                for part in 0..phrase.len().div_ceil(bar) {
+                    spans[(b + part) % count].push((id, part * bar));
+                }
+            }
+            // A single scratch bar keeps long projects out of the inner loop's working set.
+            for (b, parts) in spans.into_iter().enumerate() {
+                if parts.is_empty() {
+                    continue;
+                }
+                buffer.fill([0.; 2]);
+                for (id, offset) in parts {
+                    let tail = &cache[id].as_ref().unwrap()[offset..];
+                    for (dst, s) in buffer.iter_mut().zip(tail) {
+                        dst[0] += s[0];
+                        dst[1] += s[1];
+                    }
+                }
+                let start = b * bar;
+                let output = &mut mix[2 * start..2 * (start + bar)];
+                let mut offset = 0;
+                while offset < bar {
+                    let pos = start + offset;
+                    let window = pos / WINDOW;
+                    let end = (offset + WINDOW - pos % WINDOW).min(bar);
+                    let mut peak = meters[window][index];
+                    let out = &mut output[2 * offset..2 * end];
+                    for (j, (s, dst)) in buffer[offset..end]
+                        .iter()
+                        .zip(out.chunks_exact_mut(2))
+                        .enumerate()
+                    {
+                        let level = if automate {
+                            lane.volume.gain(pos + j, bar)
                         } else {
-                            synth = tone(index, note.pitch, lane, end - start);
-                            &synth
+                            1.
                         };
-                        samples.resize(samples.len().max(start + sound.len()), 0.);
-                        let gain = f32::from(note.velocity) * f32::from(lane.level) / 10000.;
-                        for (dst, s) in samples[start..].iter_mut().zip(sound) {
-                            *dst += gain * s;
+                        for ch in 0..2 {
+                            let x = s[ch] * level * gains[ch];
+                            peak[ch] = peak[ch].max(x.abs());
+                            dst[ch] += x;
                         }
                     }
-                    samples
-                });
-                for (i, s) in phrase.iter().enumerate() {
-                    let pos = 2 * ((b * bar + i) % len);
-                    let s = if automate {
-                        *s * lane.volume.gain(pos / 2, bar)
-                    } else {
-                        *s
-                    };
-                    mix[pos] += s * gains[0];
-                    mix[pos + 1] += s * gains[1];
+                    meters[window][index] = peak;
+                    offset = end;
                 }
             }
         }
-        for x in &mut mix {
-            *x /= 1. + x.abs();
+        let master = f32::from(self.master) * 0.01;
+        for (chunk, peaks) in mix.chunks_mut(2 * WINDOW).zip(&mut meters) {
+            for frame in chunk.chunks_exact_mut(2) {
+                for (peak, x) in peaks[LANES].iter_mut().zip(frame) {
+                    *x = master * *x / (1. + x.abs());
+                    *peak = peak.max(x.abs());
+                }
+            }
         }
-        mix
+        Mix {
+            samples: mix,
+            meters,
+        }
     }
+}
+pub const WINDOW: usize = 1024;
+pub type Levels = [[f32; 2]; LANES + 1];
+pub struct Mix {
+    pub samples: Vec<f32>,
+    pub meters: Vec<Levels>,
 }
 
 fn tone(index: usize, pitch: u8, lane: &Lane, length: usize) -> Vec<f32> {

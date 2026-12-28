@@ -2,14 +2,46 @@ mod audio;
 mod ui;
 use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
-use oxyloops_song::{Note, Song};
+use oxyloops_song::{Note, Sample, Song};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
 };
 
-const LIMIT: u64 = 4 * 1024 * 1024;
+const LIMIT: u64 = 48 * 1024 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum View {
+    #[default]
+    Arrange,
+    Sampler,
+    Mixer,
+}
+
+enum Finished {
+    Opened(Box<Song>),
+    Saved(Box<Song>),
+    Imported(usize, Sample),
+    Exported,
+}
+
+fn import(path: &Path) -> Result<Sample, String> {
+    let mut bytes = Vec::new();
+    const MAX: u64 = 12 * 1024 * 1024;
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX {
+        return Err("WAV exceeds 12 MiB".into());
+    }
+    Sample::from_wav(
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        &bytes,
+    )
+}
 
 fn open(path: &Path) -> Result<Song, String> {
     let mut bytes = Vec::new();
@@ -17,7 +49,7 @@ fn open(path: &Path) -> Result<Song, String> {
         .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMIT {
-        return Err("Project exceeds 4 MiB".into());
+        return Err("Project exceeds 48 MiB".into());
     }
     Song::load(&bytes)
 }
@@ -75,7 +107,10 @@ struct Studio {
     audio: Audio,
     status: String,
     close_prompt: bool,
-    export: Option<mpsc::Receiver<String>>,
+    job: Option<mpsc::Receiver<Result<Finished, String>>>,
+    view: View,
+    trim_start: bool,
+    meter: oxyloops_song::Levels,
     screenshot: Option<PathBuf>,
     capture_sent: bool,
 }
@@ -98,7 +133,10 @@ impl Studio {
             velocity: 85,
             status: String::new(),
             close_prompt: false,
-            export: None,
+            job: None,
+            view: View::Arrange,
+            trim_start: false,
+            meter: Default::default(),
             screenshot,
             capture_sent: false,
         }
@@ -107,19 +145,59 @@ impl Studio {
         self.audio
             .refresh(&self.song, self.pattern_mode.then_some(self.bank))
     }
+    fn background(&mut self, job: impl FnOnce() -> Result<Finished, String> + Send + 'static) {
+        if self.job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        self.status = "Working…".into();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+    }
     fn load(&mut self, path: PathBuf) {
-        match open(&path) {
-            Ok(song) => {
+        self.background(move || open(&path).map(|s| Finished::Opened(Box::new(s))));
+    }
+    fn import_wav(&mut self, path: PathBuf) {
+        let lane = self.lane;
+        self.background(move || import(&path).map(|sample| Finished::Imported(lane, sample)));
+    }
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("File operation interrupted".into()),
+        };
+        self.job = None;
+        self.status = match result {
+            Ok(Finished::Opened(song)) => {
                 self.audio.stop();
-                self.song = song;
-                self.page = 0;
+                self.song = *song;
                 self.saved = self.song.clone();
+                self.page = 0;
                 self.bank = 0;
                 self.pattern_mode = false;
-                self.status = format!("Opened {}", path.display());
+                "Project opened".into()
             }
-            Err(e) => self.status = format!("Could not open project • {e}"),
-        }
+            Ok(Finished::Imported(lane, sample)) => {
+                self.audio.stop();
+                self.lane = lane;
+                self.view = View::Sampler;
+                self.song.lanes[lane].sample = Some(sample);
+                "Sample loaded. Project saves include the complete recording.".into()
+            }
+            Ok(Finished::Saved(song)) => {
+                self.saved = *song;
+                "Project saved".into()
+            }
+            Ok(Finished::Exported) => "Exported stereo WAV".into(),
+            Err(error) => format!("File error • {error}"),
+        };
     }
     fn save(&mut self, wav: bool) {
         let suffix = if wav { "wav" } else { "json" };
@@ -137,27 +215,17 @@ impl Studio {
             self.status = "Choose a new filename to keep the existing file safe".into();
             return;
         }
-        if wav {
-            let (tx, rx) = mpsc::channel();
-            self.export = Some(rx);
-            self.status = "Rendering the full song…".into();
-            let song = self.song.clone();
-            std::thread::spawn(move || {
-                let result = write_new(&path, &oxyloops_engine::stereo_wav(&song.render(None)));
-                let _ = tx.send(match result {
-                    Ok(()) => format!("Exported {}", path.display()),
-                    Err(e) => format!("Export failed • {e}"),
-                });
-            });
-        } else {
-            self.status = match write_new(&path, &self.song.save()) {
-                Ok(()) => {
-                    self.saved = self.song.clone();
-                    format!("Saved {}", path.display())
-                }
-                Err(e) => format!("Save failed • {e}"),
+        let song = self.song.clone();
+        self.background(move || {
+            if wav {
+                write_new(&path, &oxyloops_engine::stereo_wav(&song.render(None)))
+                    .map_err(|e| e.to_string())?;
+                Ok(Finished::Exported)
+            } else {
+                write_new(&path, &song.save()).map_err(|e| e.to_string())?;
+                Ok(Finished::Saved(Box::new(song)))
             }
-        }
+        });
     }
     fn toggle_note(&mut self, step: u8, pitch: u8) {
         let notes = &mut self.song.lanes[self.lane].patterns[self.bank];
@@ -214,23 +282,22 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if let Some(rx) = &self.export {
-            if let Ok(message) = rx.try_recv() {
-                self.export = None;
-                self.status = message
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50))
-            }
-        }
         if ctx.input(|i| i.viewport().close_requested())
-            && (self.song != self.saved || self.export.is_some())
+            && (self.song != self.saved || self.job.is_some())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.close_prompt = true;
         }
         let before = self.song.clone();
         let mode = self.pattern_mode.then_some(self.bank);
+        self.poll(ctx);
         let history = self.interface(ctx);
+        if self.job.is_some() {
+            egui::Modal::new("working".into()).show(ctx, |ui| {
+                ui.label("Processing audio and project data…");
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         let held = ctx.input(|i| i.pointer.primary_down());
         if let Some(redo) = history {
             self.history.move_edit(&mut self.song, redo);
@@ -247,8 +314,8 @@ impl eframe::App for Studio {
         if self.close_prompt {
             egui::Modal::new("close".into()).show(ctx, |ui| {
                 ui.heading("Close OxyLoops?");
-                if self.export.is_some() {
-                    ui.label("Wait for WAV export to finish.");
+                if self.job.is_some() {
+                    ui.label("Wait for the file operation to finish.");
                 } else if ui.button("Discard unsaved edits and close").clicked() {
                     self.saved = self.song.clone();
                     self.close_prompt = false;
@@ -266,9 +333,14 @@ impl eframe::App for Studio {
 fn main() -> eframe::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut screenshot = None;
+    let mut view = View::Arrange;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
+        if arg == "--mixer" {
+            view = View::Mixer
+        } else if arg == "--sampler" {
+            view = View::Sampler
+        } else if arg == "--screenshot" {
             screenshot = Some(PathBuf::from(args.next().expect("Missing PNG filename")))
         } else {
             song = open(Path::new(&arg)).unwrap_or_else(|e| {
@@ -288,7 +360,9 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             ui::theme(&cc.egui_ctx);
-            Ok(Box::new(Studio::new(song, screenshot)))
+            let mut studio = Studio::new(song, screenshot);
+            studio.view = view;
+            Ok(Box::new(studio))
         }),
     )
 }
@@ -311,6 +385,24 @@ mod tests {
         history.move_edit(&mut song, false);
         history.record(song.clone(), false);
         assert!(history.future.is_empty());
+    }
+    #[test]
+    fn saved_project_is_independent_of_original_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        let original = oxyloops_engine::wav(&[0.25, 0.5, -0.5]);
+        std::fs::write(&path, &original).unwrap();
+        let mut song = Song::default();
+        let mut sample = import(&path).unwrap();
+        sample.start = 1;
+        song.lanes[1].sample = Some(sample);
+        let project = dir.path().join("project.json");
+        write_new(&project, &song.save()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::rename(&path, dir.path().join("moved.wav")).unwrap();
+        let restored = open(&project).unwrap();
+        assert_eq!(song, restored);
+        assert_eq!(restored.preview(1, 0), [[0.5, 0.5], [-0.5, -0.5]]);
     }
     #[test]
     fn protect_existing_file() {
