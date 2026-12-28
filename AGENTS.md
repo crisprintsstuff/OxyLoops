@@ -14,3 +14,14 @@ Use feature branches and leave merging to a maintainer.
   Retain readers for existing versions when changing the schema. Save to new
   downloads and never overwrite input files in place.
 - scripts/build.py generates the standalone app. Edit the source, never dist/.
+
+## Native desktop
+
+- crates/song owns the versioned song, v1 import, timing of linked clips,
+  envelopes and stereo rendering. Keep it device-free and window-free.
+- crates/desktop owns egui/winit, device playback, undo, file dialogs and
+  background jobs. Keep file writes atomic and refuse existing destinations.
+  Never block or allocate in the CPAL callback.
+- Review RFC 0002. Inspect a fresh native screenshot and run the desktop
+  interaction tests with each UI change. Measure DSP work with the render_timing
+  example. Document what ran and distinguish simulated from physical devices.

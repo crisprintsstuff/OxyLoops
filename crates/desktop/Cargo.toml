@@ -1,0 +1,20 @@
+[package]
+name = "oxyloops-desktop"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxyloops-engine = { path = "../engine" }
+oxyloops-song = { path = "../song" }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+cpal = "0.15.3"
+rfd = "0.15"
+tempfile = "3"
+png = "0.17"
+
+[[bin]]
+name = "oxyloops"
+path = "src/main.rs"
