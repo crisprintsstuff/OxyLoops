@@ -220,3 +220,171 @@ fn pcm_widths_and_floating_point() {
         }
     }
 }
+
+mod inserts {
+    use super::*;
+    use crate::effects::{Chain, Effect, Insert, MAX_SLOTS};
+
+    fn chain(effects: &[Effect]) -> Chain {
+        Chain {
+            bypass: false,
+            slots: effects
+                .iter()
+                .map(|&effect| Insert {
+                    effect,
+                    bypass: false,
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn eq_and_linked_compression() {
+        let mut signal = vec![[0.5, 0.25]; 2048];
+        chain(&[Effect::Eq {
+            low: 6,
+            mid: 0,
+            high: 0,
+        }])
+        .process(&mut signal, 120);
+        assert!((signal[1000][0] - 0.99763).abs() < 0.001);
+        let mut treble: Vec<_> = (0..2048)
+            .map(|i| [if i % 2 == 0 { 0.5 } else { -0.5 }, 0.])
+            .collect();
+        chain(&[Effect::Eq {
+            low: 0,
+            mid: 0,
+            high: -12,
+        }])
+        .process(&mut treble, 120);
+        assert!(treble[1024][0].abs() < 0.25);
+        chain(&[Effect::DEFAULTS[1]]).process(&mut signal, 120);
+        assert!(signal[1000][0] < 0.3);
+        assert_eq!(signal[1000][0], signal[1000][1] * 2.);
+    }
+    #[test]
+    fn delay_feedback_continues_through_seam() {
+        let mut pulse = vec![[0.; 2]; 96000];
+        pulse[95000] = [1., 0.];
+        chain(&[Effect::Delay {
+            time: 500,
+            sync: true,
+            steps: 1,
+            feedback: 50,
+            mix: 100,
+        }])
+        .process(&mut pulse, 120);
+        assert_eq!(pulse[4999], [0.; 2]);
+        assert!((pulse[5000][0] - 1.).abs() < 0.0001);
+        assert!((pulse[11000][0] - 0.5).abs() < 0.0001);
+        assert_eq!(pulse[5000][1], 0.);
+        let mut single = vec![[0.; 2]; 96000];
+        single[0] = [0., 1.];
+        chain(&[Effect::Delay {
+            time: 150,
+            sync: false,
+            steps: 1,
+            feedback: 0,
+            mix: 100,
+        }])
+        .process(&mut single, 120);
+        assert_eq!(single[7200], [0., 1.]);
+    }
+    #[test]
+    fn stereo_reverb_crosses_boundary_and_decays() {
+        let mut pulse = vec![[0.; 2]; RATE * 2];
+        pulse[RATE * 2 - 1] = [1., 0.];
+        chain(&[Effect::Reverb {
+            decay: 750,
+            damping: 35,
+            mix: 100,
+        }])
+        .process(&mut pulse, 120);
+        let energy = |block: &[[f32; 2]]| block.iter().flatten().map(|s| s * s).sum::<f32>();
+        assert!(energy(&pulse[..RATE / 2]) > 0.2);
+        assert!(energy(&pulse[RATE..]) < 0.0001);
+        assert!(pulse.iter().any(|s| s[1].abs() > 0.01));
+    }
+    #[test]
+    fn order_bypass_and_validation() {
+        let mut c = chain(&[
+            Effect::Eq {
+                low: 9,
+                mid: 0,
+                high: 0,
+            },
+            Effect::DEFAULTS[1],
+        ]);
+        let dry = vec![[0.4; 2]; 2048];
+        let mut first = dry.clone();
+        c.process(&mut first, 120);
+        c.slots.swap(0, 1);
+        let mut second = dry.clone();
+        c.process(&mut second, 120);
+        assert!((first[500][0] - second[500][0]).abs() > 0.1);
+        c.bypass = true;
+        let mut same = dry.clone();
+        c.process(&mut same, 120);
+        assert_eq!(same, dry);
+        c.bypass = false;
+        for slot in &mut c.slots {
+            slot.bypass = true;
+        }
+        c.process(&mut same, 120);
+        assert_eq!(same, dry);
+        c.slots[0].effect = Effect::Delay {
+            time: 0,
+            sync: false,
+            steps: 1,
+            feedback: 100,
+            mix: 75,
+        };
+        assert!(c.validate().is_err());
+        assert!(
+            chain(&[Effect::DEFAULTS[0]; MAX_SLOTS + 1])
+                .validate()
+                .is_err()
+        );
+    }
+    #[test]
+    fn wet_mix_persists_and_meters_follow_inserts() {
+        let mut song = Song {
+            bars: 2,
+            ..Default::default()
+        };
+        song.lanes[0].patterns[0].push(note(15));
+        let dry = song.render(None);
+        song.lanes[0].inserts = chain(&[Effect::Delay {
+            time: 250,
+            feedback: 0,
+            mix: 100,
+            sync: false,
+            steps: 1,
+        }]);
+        let delayed = song.mix(None);
+        assert!(delayed.samples[..192000].iter().all(|s| *s == 0.));
+        assert!(delayed.samples[192000..].iter().any(|s| s.abs() > 0.01));
+        assert!(delayed.meters[100][0][0] > 0.);
+        song.master_inserts = chain(&Effect::DEFAULTS);
+        let wet = song.mix(None);
+        let reopened = Song::load(&song.save()).unwrap();
+        assert_eq!(reopened, song);
+        assert_eq!(reopened.render(None), wet.samples);
+        assert_ne!(wet.samples, delayed.samples);
+        assert_eq!(
+            oxyloops_engine::stereo_wav(&wet.samples),
+            oxyloops_engine::stereo_wav(&reopened.render(None))
+        );
+        song.lanes[0].inserts.bypass = true;
+        song.master_inserts.bypass = true;
+        assert_eq!(song.render(None), dry);
+        let mut v3 = serde_json::to_value(&song).unwrap();
+        v3["version"] = 3.into();
+        v3.as_object_mut().unwrap().remove("master_inserts");
+        for lane in v3["lanes"].as_array_mut().unwrap() {
+            lane.as_object_mut().unwrap().remove("inserts");
+        }
+        let migrated = Song::load(v3.to_string().as_bytes()).unwrap();
+        assert_eq!(migrated.render(None), dry);
+        assert_eq!(migrated.version, 4);
+    }
+}

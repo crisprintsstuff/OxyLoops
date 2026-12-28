@@ -42,10 +42,29 @@ has been exercised so far.
    edits the selected instrument in Song mode. Drag near a bar boundary to
    set a percentage of the lane level. The line interpolates between points.
 5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save as** creates a new
-   version 3 JSON file. **Open** also reads v1 browser and v2 desktop files. The
+   version 4 JSON file. **Open** reads v1 browser and v2–v3 desktop files. The
    browser only reads version 1. Use a fresh filename for each save or export.
    There is no autosave. **Export song WAV** renders all active bars as
    48 kHz 16-bit stereo, even while auditioning a pattern.
+
+## Sample library
+
+In **Library**, choose a folder or drop one onto the window. You can also
+run `cargo run --release -- --library /path/to/samples`. OxyLoops searches
+the folder and its subfolders for WAV files. The scan skips nested symbolic
+links and stops after 50,000 directory entries. Use **Refresh** after adding
+files, or choose a smaller folder if the browser reports a scan limit.
+
+- Search by filename or folder. Star a file to include it in **Favorites**.
+  Folder choice and favorites last for the current session.
+- Select a file or use the up/down keys outside the search field. The
+  waveform, duration, sample rate and channels describe the original file.
+  With transport stopped, use **Preview** or turn on **Auto-preview**.
+  Previews bypass all mixer processing and leave the project unchanged.
+- Choose **Destination**, then **Load into** to replace that instrument's
+  source and open the sampler. This keeps the existing patterns, tuning and
+  mixer settings. Undo restores the prior source. A WAV that fails decoding
+  cannot be loaded.
 
 ## Sampler
 
@@ -67,7 +86,7 @@ a sampled lane to return to its controls.
   inputs are PCM 8/16/24/32-bit and 32-bit float. Imported audio is stored at
   the source rate in 16-bit PCM. The source file stays unchanged.
 
-**Before sharing a project**, remember that version 3 embeds the entire
+**Before sharing a project**, remember that version 4 embeds the entire
 recording, including audio outside the trimmed region. You can move the
 original WAV after saving. Projects are limited to 48 MiB.
 
@@ -78,6 +97,28 @@ reset it. Level, pan, mute and solo are shared with **Arrange**. The master
 fader adjusts final playback and export after the mix's soft limiter. The
 stereo meters show post-fader peaks from 1,024-frame windows during playback.
 A lane can exceed 0 dBFS before limiting.
+
+### Insert effects
+
+Select any channel heading, including **Master**, then click an effect to
+append it. Each chain holds up to eight inserts. Audio passes through the list
+from top to bottom. Select a row to edit its parameters. Use **Up** and
+**Down** to reorder, uncheck a row to bypass one insert, or use **Bypass all**
+to compare the chain with the dry signal. **Reset** restores the selected
+effect's defaults. **×** removes it. Changes can be undone.
+
+| Effect | Controls |
+| --- | --- |
+| EQ | Boost or cut low, mid and high bands by up to 18 dB. Crossovers are 220 Hz and 3.2 kHz. |
+| Compressor | Linked stereo peak detection with threshold, ratio, attack, release and makeup gain. |
+| Reverb | Set decay time, high-frequency damping and wet percentage. |
+| Delay | Set the time in sixteenth notes at project tempo or turn off sync for milliseconds. Adjust feedback and wet percentage. |
+
+Lane inserts precede level, automation and pan. Master inserts process the
+combined signal before the limiter and master fader. Song and pattern playback
+use the same processing as WAV export. Echoes and reverb wrap across the loop
+boundary, so exporting a song preserves its exact bar count. Version 4 stores
+insert order, settings and bypass state. Earlier projects start with empty chains.
 
 This prototype renders edits on a worker thread. Long projects can take
 longer to update during playback. Instrument lanes are fixed. Live recording,
@@ -117,5 +158,5 @@ python3 scripts/build.py
 The first build needs access to the Rust package registry. The app itself makes
 no network requests. Only the source is tracked.
 
-See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arranger.md), [sampler and mixer](docs/rfcs/0003-sampler-mixer.md)
-and [contribution guide](CONTRIBUTING.md).
+See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arranger.md), [sampler and mixer](docs/rfcs/0003-sampler-mixer.md),
+[library and effects](docs/rfcs/0004-library-effects.md) and [contribution guide](CONTRIBUTING.md).

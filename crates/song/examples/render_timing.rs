@@ -1,5 +1,8 @@
 //! Synthetic stress input for measuring render work. No audio device or file.
-use oxyloops_song::{Note, Song};
+use oxyloops_song::{
+    Note, Song,
+    effects::{Effect, Insert},
+};
 use std::{hint::black_box, time::Instant};
 fn main() {
     let mut song = Song::default();
@@ -20,6 +23,21 @@ fn main() {
         if index == 0 {
             lane.volume.start = 0;
         }
+    }
+    if std::env::args().any(|arg| arg == "--effects") {
+        let mut settings = Effect::DEFAULTS;
+        settings[0] = Effect::Eq {
+            low: 3,
+            mid: -2,
+            high: 1,
+        };
+        song.master_inserts.slots = settings
+            .into_iter()
+            .map(|effect| Insert {
+                bypass: false,
+                effect,
+            })
+            .collect();
     }
     for bars in [1, 8, 32] {
         song.bars = bars;

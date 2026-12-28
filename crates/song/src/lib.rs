@@ -3,6 +3,8 @@ use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
 use std::{array, f32::consts::TAU};
 
+pub mod effects;
+use effects::Chain;
 mod sample;
 pub use sample::Sample;
 pub const LANES: usize = 8;
@@ -71,6 +73,8 @@ impl Envelope {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Lane {
     #[serde(default)]
+    pub inserts: Chain,
+    #[serde(default)]
     pub sample: Option<Sample>,
     #[serde(default)]
     pub volume: Envelope,
@@ -88,6 +92,7 @@ impl Default for Lane {
         let mut clips = [None; BARS];
         clips[0] = Some(0);
         Self {
+            inserts: Chain::default(),
             sample: None,
             volume: Envelope::default(),
             level: 80,
@@ -105,6 +110,8 @@ impl Default for Lane {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Song {
     version: u8,
+    #[serde(default)]
+    pub master_inserts: Chain,
     #[serde(default = "unity")]
     pub master: u8,
     pub bpm: u16,
@@ -118,7 +125,8 @@ fn unity() -> u8 {
 impl Default for Song {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
+            master_inserts: Chain::default(),
             master: 100,
             bpm: 120,
             swing: 0,
@@ -177,9 +185,15 @@ impl Song {
                 }
                 song
             }
-            Some(2 | 3) => {
+            Some(2..=4) => {
                 let mut parsed: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                parsed.version = 3;
+                if parsed.version < 4 {
+                    parsed.master_inserts = Chain::default();
+                    for lane in &mut parsed.lanes {
+                        lane.inserts = Chain::default();
+                    }
+                }
+                parsed.version = 4;
                 parsed
             }
             _ => return Err("Unsupported OxyLoops project version".into()),
@@ -189,6 +203,7 @@ impl Song {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.master_inserts.validate()?;
         if self.master > 100
             || !(40..=240).contains(&self.bpm)
             || self.swing > 75
@@ -197,6 +212,7 @@ impl Song {
             return Err("Invalid timing or song length".into());
         }
         for (index, lane) in self.lanes.iter().enumerate() {
+            lane.inserts.validate()?;
             if let Some(sample) = &lane.sample {
                 sample.validate()?;
             }
@@ -282,7 +298,7 @@ impl Song {
                 &pitched
             };
             samples.resize(samples.len().max(start + sound.len()), [0.; 2]);
-            let gain = f32::from(note.velocity) * f32::from(lane.level) / 10000.;
+            let gain = f32::from(note.velocity) / 100.;
             for (dst, s) in samples[start..].iter_mut().zip(sound) {
                 dst[0] += gain * s[0];
                 dst[1] += gain * s[1];
@@ -309,7 +325,8 @@ impl Song {
             }
             let automate = bank.is_none() && lane.volume != Envelope::default();
             let pan = f32::from(lane.pan) / 100.;
-            let gains = [1. - pan.max(0.), 1. + pan.min(0.)];
+            let gains =
+                [1. - pan.max(0.), 1. + pan.min(0.)].map(|g| g * f32::from(lane.level) / 100.);
             let mut cache: [Option<Vec<[f32; 2]>>; BANKS] = Default::default();
             let mut drum = None;
             let mut spans = vec![Vec::new(); count];
@@ -337,19 +354,39 @@ impl Song {
                     spans[(b + part) % count].push((id, part * bar));
                 }
             }
-            // A single scratch bar keeps long projects out of the inner loop's working set.
-            for (b, parts) in spans.into_iter().enumerate() {
-                if parts.is_empty() {
-                    continue;
-                }
-                buffer.fill([0.; 2]);
-                for (id, offset) in parts {
+            if spans.iter().all(Vec::is_empty) {
+                continue;
+            }
+            let sum_bar = |dst: &mut [[f32; 2]], parts: &[(usize, usize)]| {
+                dst.fill([0.; 2]);
+                for &(id, offset) in parts {
                     let tail = &cache[id].as_ref().unwrap()[offset..];
-                    for (dst, s) in buffer.iter_mut().zip(tail) {
-                        dst[0] += s[0];
-                        dst[1] += s[1];
+                    for (frame, s) in dst.iter_mut().zip(tail) {
+                        frame[0] += s[0];
+                        frame[1] += s[1];
                     }
                 }
+            };
+            // Time-based inserts need the preceding loop, including quiet bars.
+            // Dry lanes still use only a single scratch bar.
+            let processed = lane.inserts.active().then(|| {
+                let mut track = vec![[0.; 2]; len];
+                for (dst, parts) in track.chunks_exact_mut(bar).zip(&spans) {
+                    sum_bar(dst, parts)
+                }
+                lane.inserts.process(&mut track, self.bpm);
+                track
+            });
+            for (b, parts) in spans.iter().enumerate() {
+                let source = if let Some(track) = &processed {
+                    &track[b * bar..(b + 1) * bar]
+                } else {
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    sum_bar(&mut buffer, parts);
+                    &buffer[..]
+                };
                 let start = b * bar;
                 let output = &mut mix[2 * start..2 * (start + bar)];
                 let mut offset = 0;
@@ -359,7 +396,7 @@ impl Song {
                     let end = (offset + WINDOW - pos % WINDOW).min(bar);
                     let mut peak = meters[window][index];
                     let out = &mut output[2 * offset..2 * end];
-                    for (j, (s, dst)) in buffer[offset..end]
+                    for (j, (s, dst)) in source[offset..end]
                         .iter()
                         .zip(out.chunks_exact_mut(2))
                         .enumerate()
@@ -380,6 +417,8 @@ impl Song {
                 }
             }
         }
+        self.master_inserts
+            .process(mix.as_chunks_mut::<2>().0, self.bpm);
         let master = f32::from(self.master) * 0.01;
         for (chunk, peaks) in mix.chunks_mut(2 * WINDOW).zip(&mut meters) {
             for frame in chunk.chunks_exact_mut(2) {

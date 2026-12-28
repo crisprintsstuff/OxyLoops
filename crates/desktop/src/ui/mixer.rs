@@ -20,11 +20,29 @@ impl Studio {
             });
         });
         ui.add_space(10.);
+        let h = (ui.available_height() - 28.).clamp(455., 590.);
+        if ui.available_width() >= 1110. {
+            ui.horizontal_top(|ui| {
+                let w = ui.available_width() - 372.;
+                ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+                    self.strips(ui, h)
+                });
+                ui.allocate_ui_with_layout(vec2(365., h), Layout::top_down(Align::Min), |ui| {
+                    self.rack(ui, h)
+                });
+            });
+        } else {
+            self.strips(ui, 410.);
+            ui.add_space(10.);
+            self.rack(ui, 565.);
+        }
+    }
+    fn strips(&mut self, ui: &mut Ui, h: f32) {
         let playing = self.audio.status().0;
         let levels = self.audio.levels();
         let fall = 0.05f32.powf(ui.input(|i| i.stable_dt));
         let w = (ui.available_width() - 8. * 7.) / 9.;
-        let h = (ui.available_height() - 28.).clamp(400., 590.);
+
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         for (i, peaks) in levels.into_iter().enumerate() {
             let master = i == LANES;
@@ -39,7 +57,47 @@ impl Studio {
             ui.painter()
                 .rect_filled(rect(2., w - 8., 3.), 2., if active { color } else { GRID });
             let name = if master { "Master" } else { NAMES[i] };
-            label(ui, rect(26., w, 26.), name, color, 15.);
+            let chain = if master {
+                &self.song.master_inserts
+            } else {
+                &self.song.lanes[i].inserts
+            };
+            let header = rect(26., w - 6., 39.);
+            if tile(
+                ui,
+                header,
+                ("bus", i),
+                if i == self.bus {
+                    color.gamma_multiply(0.2)
+                } else {
+                    C::TRANSPARENT
+                },
+            )
+            .on_hover_text("Edit inserts")
+            .clicked()
+            {
+                self.bus = i;
+                self.slot = 0;
+                if !master {
+                    self.lane = i;
+                }
+            }
+            label(ui, rect(18., w, 18.), name, color, 14.);
+            let count = chain.slots.len();
+            let hint = if count == 0 {
+                "+ FX".to_string()
+            } else if chain.bypass {
+                "Bypassed".to_string()
+            } else {
+                format!("{count} FX")
+            };
+            label(
+                ui,
+                rect(36., w, 14.),
+                hint,
+                if chain.active() { color } else { DIM },
+                11.,
+            );
             let level = if master {
                 &mut self.song.master
             } else {

@@ -48,3 +48,10 @@ To inspect the sampler or mixer, add `--sampler` or `--mixer` to the native
 screenshot command. A project JSON can be passed before either option.
 Use a synthetic source for visuals. Check that projects still play after
 the source WAV moves and that newly introduced DSP matches the meter tests.
+
+For the library view, use `--library /path/to/test-folder --screenshot target/library.png`.
+Use synthetic WAV files and inspect the output for private path information.
+For a mixer comparison, run the benchmark above, then repeat with
+`cargo run --release -p oxyloops-song --example render_timing -- --effects`.
+This enables all four processors on the master. Report the measured project
+length and distinguish render time from device latency.
