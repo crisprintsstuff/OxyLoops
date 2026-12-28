@@ -45,3 +45,14 @@ The file reader uses the [hound 3.5.1 public API](https://docs.rs/hound/3.5.1/ho
 (Apache-2.0) and project storage uses
 [base64 0.22.1](https://docs.rs/base64/0.22.1/base64/) (MIT or Apache-2.0).
 Tests generate PCM and float buffers locally. No recordings are bundled.
+
+## Local library and insert chains
+
+The maintainer requested WAV browsing, EQ, compression, reverb and delay.
+RFC 0004 records the workflow. The implementation uses the Rust standard
+library for indexing and the existing WAV importer. The DSP uses complementary
+one-pole filters, stereo-linked gain smoothing, a damped feedback network
+and a circular delay line. All code and controls were designed for this
+project. No external effect implementation, recording or preset was used.
+Generated pulses and deterministic test buffers check timing, gain,
+ordering, bypass, stereo tails and round trips.

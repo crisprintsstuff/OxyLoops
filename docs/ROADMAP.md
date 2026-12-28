@@ -1,6 +1,6 @@
 # OxyLoops roadmap
 
-Last updated 2026-12-28. Native arranger merged. Sampler and mixer under review.
+Last updated 2026-12-28. Sampler and mixer merged. Library and inserts under review.
 
 ## Usable today
 
@@ -12,6 +12,9 @@ Last updated 2026-12-28. Native arranger merged. Sampler and mixer under review.
 - [x] Undo and redo, safe new-file saves and browser project import
 - [x] Short WAV import, trim, reverse, edge fades and embedded v3 projects
 - [x] Dedicated eight-lane mixer, stereo meters and master output
+- [x] Local WAV search, favorites, dry preview and lane assignment
+- [x] Reorderable lane and master inserts with EQ, compressor, reverb and delay
+- [x] Version 4 projects with bypass state and migration from v1–v3
 - [x] Engine, document, interaction, screenshot and virtual output checks
 
 ## Remaining work
@@ -19,7 +22,7 @@ Last updated 2026-12-28. Native arranger merged. Sampler and mixer under review.
 - [ ] Physical device listening, output selection and low-latency block rendering
 - [ ] Windows and macOS builds, packaging and cross-platform validation
 - [ ] Autosave, recovery and longer arrangements with flexible tracks
-- [ ] Sample library, slicing, long audio tracks, recording and MIDI input
-- [ ] Effect chains, sends, routing, plugin hosting and more automation targets
+- [ ] Sample slicing, long audio tracks, recording and MIDI input
+- [ ] Sends, routing, plugin hosting and more automation targets
 
 Third-party project compatibility would need a separate clean-room proposal.

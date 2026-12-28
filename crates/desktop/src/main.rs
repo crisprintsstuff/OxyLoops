@@ -1,4 +1,5 @@
 mod audio;
+mod library;
 mod ui;
 use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
@@ -16,6 +17,7 @@ enum View {
     Arrange,
     Sampler,
     Mixer,
+    Library,
 }
 
 enum Finished {
@@ -109,6 +111,9 @@ struct Studio {
     close_prompt: bool,
     job: Option<mpsc::Receiver<Result<Finished, String>>>,
     view: View,
+    library: library::Library,
+    bus: usize,
+    slot: usize,
     trim_start: bool,
     meter: oxyloops_song::Levels,
     screenshot: Option<PathBuf>,
@@ -135,6 +140,9 @@ impl Studio {
             close_prompt: false,
             job: None,
             view: View::Arrange,
+            library: Default::default(),
+            bus: 0,
+            slot: 0,
             trim_start: false,
             meter: Default::default(),
             screenshot,
@@ -252,6 +260,9 @@ impl Studio {
         }
     }
     fn capture(&mut self, ctx: &egui::Context) {
+        if self.view == View::Library && self.library.busy() {
+            return;
+        }
         let Some(path) = self.screenshot.as_ref() else {
             return;
         };
@@ -334,9 +345,13 @@ fn main() -> eframe::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut screenshot = None;
     let mut view = View::Arrange;
+    let mut library = None;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
-        if arg == "--mixer" {
+        if arg == "--library" {
+            view = View::Library;
+            library = args.next().map(PathBuf::from);
+        } else if arg == "--mixer" {
             view = View::Mixer
         } else if arg == "--sampler" {
             view = View::Sampler
@@ -362,6 +377,9 @@ fn main() -> eframe::Result<()> {
             ui::theme(&cc.egui_ctx);
             let mut studio = Studio::new(song, screenshot);
             studio.view = view;
+            if let Some(folder) = library {
+                studio.library.browse(folder)
+            }
             Ok(Box::new(studio))
         }),
     )

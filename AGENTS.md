@@ -32,3 +32,11 @@ Read RFC 0003 before editing the sampler or mixer. Keep source audio immutable
 and shared across history entries. Preserve support for v1, v2 and v3 files.
 Never resolve sample paths from a project. Use generated test inputs and
 keep private recordings out of source, test fixtures and screenshots.
+
+## Library and inserts
+
+Read RFC 0004 for the v4 project schema. Only user-selected local directories
+belong in the session library. Keep paths out of project documents and scans
+off the UI thread. Run insert DSP in the song renderer and keep the callback
+allocation-free. Exercise both dry and processed render benchmarks, including
+loop boundaries, ordering, bypass and project reloads.

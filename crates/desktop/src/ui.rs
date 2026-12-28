@@ -1,5 +1,7 @@
 use super::{Studio, View};
+mod browser;
 mod mixer;
+mod rack;
 mod sampler;
 use eframe::egui::{Color32 as C, *};
 use oxyloops_song::{BARS, NAMES};
@@ -93,7 +95,12 @@ impl Studio {
             && let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
-            self.import_wav(path)
+            if path.is_dir() {
+                self.view = View::Library;
+                self.library.browse(path);
+            } else {
+                self.import_wav(path)
+            }
         }
         if !ctx.wants_keyboard_input() && !self.close_prompt && self.job.is_none() {
             ctx.input_mut(|i| {
@@ -136,6 +143,7 @@ impl Studio {
                     ui.separator();
                     for (view, title) in [
                         (View::Arrange, "Arrange"),
+                        (View::Library, "Library"),
                         (View::Sampler, "Sampler"),
                         (View::Mixer, "Mixer"),
                     ] {
@@ -145,11 +153,18 @@ impl Studio {
                             Button::new(title)
                         };
                         if ui.add(button).clicked() {
+                            if self.view == View::Library && !playing {
+                                self.audio.stop();
+                            }
+                            if view == View::Mixer {
+                                self.bus = self.lane;
+                                self.slot = 0;
+                            }
                             self.view = view;
                             self.status.clear();
                         }
                     }
-                    if self.saved != self.song {
+                    if self.saved != self.song && ui.available_width() > 355. {
                         ui.colored_label(LIME, "Edited");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -184,7 +199,8 @@ impl Studio {
                 let hint=match self.view{
                     View::Arrange=>"Click to select   •   Shift-click to replace   •   Drag to move   •   Shift-drag to copy   •   Right-click to erase",
                     View::Sampler=>"Drop a WAV onto the selected instrument. Saves include the complete source recording.",
-                    View::Mixer=>"Drag a fader to set level. Double-click a fader to reset it. Mute overrides solo."
+                    View::Mixer=>"Select a channel header for inserts. Double-click a fader to reset it.",
+                    View::Library=>"Preview plays the dry sample. Load assigns it to the destination and keeps the lane’s notes."
                 };
                 ui.colored_label(DIM,if self.status.is_empty(){hint}else{&self.status});
             });
@@ -246,6 +262,10 @@ impl Studio {
                             .inner
                         });
                         ui.add_space(6.);
+                        if self.view == View::Library {
+                            panel(ui, |ui| self.browser(ui));
+                            return;
+                        }
                         if self.view == View::Mixer {
                             panel(ui, |ui| self.mixer(ui));
                             return;
@@ -786,13 +806,74 @@ mod tests {
         drag(&mut app, pos2(40., 400.), pos2(340., 400.));
         assert_eq!(app.song.lanes[0].sample.as_ref().unwrap().start, 250);
         app.view = View::Mixer;
-        drag(&mut app, pos2(82., 410.), pos2(82., 516.));
+        drag(&mut app, pos2(61., 410.), pos2(61., 516.));
         assert!((47..=53).contains(&app.song.lanes[0].level));
-        drag(&mut app, pos2(1176., 335.), pos2(1176., 516.));
+        drag(&mut app, pos2(825., 335.), pos2(825., 516.));
         assert!((47..=53).contains(&app.song.master));
-        let mute = pos2(62., 264.);
+        let mute = pos2(53., 264.);
         drag(&mut app, mute, mute);
         assert!(app.song.lanes[0].mute);
+    }
+
+    #[test]
+    fn change_chain_and_switch_bus() {
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        let drag = gestures();
+        let click = |app: &mut Studio, x, y| drag(app, pos2(x, y), pos2(x, y));
+        app.view = View::Mixer;
+        for x in [920., 997., 1090., 1158.] {
+            click(&mut app, x, 265.);
+        }
+        assert_eq!(app.song.lanes[0].inserts.slots.len(), 4);
+        click(&mut app, 1171., 306.);
+        assert_eq!(
+            app.song.lanes[0].inserts.slots[0].effect.title(),
+            "Compressor"
+        );
+        click(&mut app, 906., 306.);
+        assert!(app.song.lanes[0].inserts.slots[0].bypass);
+        click(&mut app, 1198., 226.);
+        assert!(app.song.lanes[0].inserts.bypass);
+        click(&mut app, 1210., 306.);
+        assert_eq!(app.song.lanes[0].inserts.slots.len(), 3);
+        click(&mut app, 835., 216.);
+        click(&mut app, 920., 265.);
+        assert_eq!(app.song.master_inserts.slots.len(), 1);
+        assert!(app.song.validate().is_ok());
+    }
+
+    #[test]
+    fn browser_load_is_explicit_and_undoable() {
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("source.wav"),
+            oxyloops_engine::wav(&[0.5; 480]),
+        )
+        .unwrap();
+        app.library.browse(dir.path().to_owned());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.library.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            app.library.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.view = View::Library;
+        app.lane = 1;
+        let dry = app.song.clone();
+        let drag = gestures();
+        drag(&mut app, pos2(614., 285.), pos2(614., 285.));
+        assert_eq!(app.library.favorites.len(), 1);
+        assert_eq!(app.song, dry);
+        drag(&mut app, pos2(825., 538.), pos2(825., 538.));
+        assert_eq!(
+            app.song.lanes[1].sample.as_ref().unwrap().name,
+            "source.wav"
+        );
+        assert!(app.song.lanes[0].sample.is_none());
+        app.history.record(dry.clone(), false);
+        app.history.move_edit(&mut app.song, false);
+        assert_eq!(app.song, dry);
     }
 
     #[test]
