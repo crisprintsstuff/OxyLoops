@@ -1,0 +1,28 @@
+# Contributing to OxyLoops
+
+Start with [the clean-room policy and source log](docs/CLEAN_ROOM.md).
+Use a feature branch and send a pull request. Sign off your own commits
+with `git commit -s` under the [Developer Certificate of Origin](https://developercertificate.org/).
+Explain the reason for a change in the commit body.
+
+Propose changes to workflows, public APIs or saved formats in a short RFC
+under `docs/rfcs/`. Include the motivation, design, tradeoffs and open questions.
+Allow at least a week for review before merging a proposal. Feedback from
+musicians on editing and timing is particularly helpful.
+
+## Checks
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 scripts/build.py
+python3 scripts/test_web.py
+```
+
+The last check needs Python Playwright and Chromium. Install with
+`python3 -m pip install playwright` in a virtual environment and
+`python3 -m playwright install chromium` if there is no system Chromium.
+Inspect `target/editor.png` for layout regressions. Include engine tests for DSP
+changes, browser checks for interactions and measurements for performance work.
+Report which devices and operating systems you actually tested.
