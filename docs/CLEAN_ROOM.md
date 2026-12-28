@@ -1,0 +1,27 @@
+# Independent implementation and source log
+
+Design from user goals, common audio concepts, public documentation and
+published research. Implement behavior independently. Record the source,
+what it informed and how it was tested. Cite research beside relevant code.
+
+Do not consult proprietary source, leaks, disassembly, decompiled material or
+copyleft implementations of the features under development. Do not copy
+branding, interface layouts, product-specific feature names, icons, sounds or
+presets. Use original assets or document compatible permissions and attribution.
+Use permissively licensed dependencies. Propose any third-party format research
+separately before starting. No circumvention or proprietary project fixtures.
+
+## First sequencer
+
+- The maintainer requested an independently implemented workstation under the
+  name OxyLoops. OxyBrush's [agent guide](https://github.com/crisprintsstuff/OxyBrush/blob/main/AGENTS.md)
+  and [contribution guide](https://github.com/crisprintsstuff/OxyBrush/blob/main/CONTRIBUTING.md)
+  informed the workflow and headless architecture. The OxyStudio README
+  established the existing suite context.
+- The design in RFC 0001 uses common 4/4 subdivisions and synthesis techniques.
+  The voices use generated oscillators and deterministic noise with amplitude
+  envelopes. The layout and waveform mark were designed for this project.
+  No external product implementation, sample pack, project file or reference
+  screenshot was used.
+- Engine tests check timing, tail wrapping, silence, determinism and WAV size.
+  Browser tests exercise the editing and export workflow.

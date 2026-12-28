@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OxyLoops · Pattern studio</title>
+<style>/*STYLE*/</style>
+<body>
+<header>
+  <div class="brand"><svg width="36" height="32" viewBox="0 0 36 32" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"><path d="M3 13v6m6-11v16M15 4v24m6-18v12m6-16v20m6-13v6"/></svg>OxyLoops</div>
+  <div class="spacer"></div>
+  <button id="open">Open</button><input hidden type="file" id="file" accept=".json">
+  <button id="save">Save project</button>
+  <button class="primary" id="export"><svg viewBox="0 0 20 20"><path d="M10 2v10m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Export WAV</button>
+</header>
+<main>
+  <section class="transport">
+    <button id="play" aria-label="Play" title="Play / pause (Space)"><span></span></button>
+    <button id="stop" aria-label="Stop" title="Stop and rewind">■</button>
+    <output id="clock">01<span> . </span>01</output>
+    <label class="tempo">Tempo <input type="number" min="40" max="240" id="bpm"> BPM</label>
+    <label class="swing">Swing <input type="range" id="swing" max="75"><output id="amount"></output></label>
+    <div class="spacer"></div>
+    <button id="undo" title="Undo" aria-label="Undo">↶</button><button id="redo" title="Redo" aria-label="Redo">↷</button>
+  </section>
+  <div class="title"><h1>Step sequencer</h1><small>1 BAR &nbsp; / &nbsp; 4 / 4</small><div class="spacer"></div><button id="clear">Clear steps</button></div>
+  <section class="rack">
+    <div id="ruler" class="line"><small>INSTRUMENTS</small></div>
+    <div id="lanes"></div>
+    <div class="line detail"><div class="voice"><h2 id="selected"></h2><canvas width="420" height="76"></canvas>
+      <label>Pitch<input id="tune" type="range" min="-12" max="12"><output id="pitch"></output></label>
+      <label>Decay<input id="decay" type="range" min="1" max="100"><output id="tail"></output></label>
+    </div>
+    <div class="dynamics"><h2>Velocity</h2><div id="bars"></div></div></div>
+  </section>
+  <footer><span id="status" role="status">Loading engine…</span><span>48 kHz &nbsp; / &nbsp; MONO</span></footer>
+</main>
+<script id="bindings">/*ENGINE*/</script>
+<script type="text/plain" id="render">/*WORKER*/</script>
+<script>/*APP*/</script>
+</body></html>
