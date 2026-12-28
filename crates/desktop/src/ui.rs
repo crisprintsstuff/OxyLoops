@@ -1,4 +1,6 @@
-use super::Studio;
+use super::{Studio, View};
+mod mixer;
+mod sampler;
 use eframe::egui::{Color32 as C, *};
 use oxyloops_song::{BARS, NAMES};
 use std::time::Duration;
@@ -86,7 +88,14 @@ impl Studio {
         if playing {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        if !ctx.wants_keyboard_input() && !self.close_prompt {
+        if self.job.is_none()
+            && !self.close_prompt
+            && let Some(path) =
+                ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            self.import_wav(path)
+        }
+        if !ctx.wants_keyboard_input() && !self.close_prompt && self.job.is_none() {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::Space) {
                     self.audio.toggle()
@@ -124,13 +133,29 @@ impl Studio {
                     if ui.button("Save as…").clicked() {
                         self.save(false)
                     }
+                    ui.separator();
+                    for (view, title) in [
+                        (View::Arrange, "Arrange"),
+                        (View::Sampler, "Sampler"),
+                        (View::Mixer, "Mixer"),
+                    ] {
+                        let button = if self.view == view {
+                            accent(title, LIME)
+                        } else {
+                            Button::new(title)
+                        };
+                        if ui.add(button).clicked() {
+                            self.view = view;
+                            self.status.clear();
+                        }
+                    }
                     if self.saved != self.song {
                         ui.colored_label(LIME, "Edited");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(9.);
                         if ui
-                            .add_enabled(self.export.is_none(), accent("Export song WAV", LIME))
+                            .add_enabled(self.job.is_none(), accent("Export song WAV", LIME))
                             .clicked()
                         {
                             self.save(true)
@@ -156,7 +181,12 @@ impl Studio {
                 if !self.audio.connected(){ui.colored_label(COLORS[4],"No audio device");}
                 else{ui.colored_label(LIME,"Stereo");}
                 ui.separator();
-                ui.colored_label(DIM,if self.status.is_empty(){"Click to place or select   •   Shift-click to replace   •   Drag to move   •   Shift-drag to copy   •   Right-click to erase"}else{&self.status});
+                let hint=match self.view{
+                    View::Arrange=>"Click to select   •   Shift-click to replace   •   Drag to move   •   Shift-drag to copy   •   Right-click to erase",
+                    View::Sampler=>"Drop a WAV onto the selected instrument. Saves include the complete source recording.",
+                    View::Mixer=>"Drag a fader to set level. Double-click a fader to reset it. Mute overrides solo."
+                };
+                ui.colored_label(DIM,if self.status.is_empty(){hint}else{&self.status});
             });
         });
         CentralPanel::default()
@@ -206,12 +236,24 @@ impl Studio {
                                 ui.label("Bars");
                                 number(ui, &mut self.song.bars, 1..=BARS);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.toggle_value(&mut self.focus, "Focus editor");
+                                    if self.view == View::Arrange {
+                                        ui.toggle_value(&mut self.focus, "Focus editor");
+                                    } else {
+                                        ui.colored_label(DIM, "48 kHz   /   Stereo");
+                                    }
                                 });
                             })
                             .inner
                         });
                         ui.add_space(6.);
+                        if self.view == View::Mixer {
+                            panel(ui, |ui| self.mixer(ui));
+                            return;
+                        }
+                        if self.view == View::Sampler {
+                            panel(ui, |ui| self.sampler(ui));
+                            return;
+                        }
                         if !self.focus {
                             panel(ui, |ui| self.timeline(ui, phase));
                         }
@@ -527,8 +569,14 @@ impl Studio {
             let l = &mut self.song.lanes[lane];
             ui.label("Tune");
             number(ui, &mut l.tune, -12..=12);
-            ui.label("Decay");
-            number(ui, &mut l.decay, 1..=100);
+            if l.sample.is_some() {
+                if ui.button("Edit WAV").clicked() {
+                    self.view = View::Sampler;
+                }
+            } else {
+                ui.label("Decay");
+                number(ui, &mut l.decay, 1..=100);
+            }
             ui.label("Velocity");
             number(ui, &mut self.velocity, 1..=100);
             if pitched {
@@ -697,13 +745,10 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Exercise the same egui hit targets as the desktop host at its initial size.
-    #[test]
-    fn place_edit_and_move_clip() {
+    fn gestures() -> impl Fn(&mut Studio, Pos2, Pos2) {
         let ctx = Context::default();
         theme(&ctx);
-        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
-        let frame = |studio: &mut Studio, events| {
+        let frame = move |studio: &mut Studio, events| {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
                 events,
@@ -713,7 +758,8 @@ mod tests {
                 studio.interface(ctx);
             });
         };
-        let drag = |studio: &mut Studio, start: Pos2, end: Pos2| {
+        move |studio: &mut Studio, start: Pos2, end: Pos2| {
+            frame(studio, vec![]);
             let button = |pos, pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
@@ -726,8 +772,33 @@ mod tests {
             );
             frame(studio, vec![Event::PointerMoved(end)]);
             frame(studio, vec![button(end, false)]);
-        };
-        frame(&mut app, vec![]);
+        }
+    }
+
+    #[test]
+    fn sampler_trim_and_mixer_controls() {
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        let drag = gestures();
+        let wav = oxyloops_engine::wav(&[0.25; 1000]);
+        app.song.lanes[0].sample =
+            Some(oxyloops_song::Sample::from_wav("sample.wav".into(), &wav).unwrap());
+        app.view = View::Sampler;
+        drag(&mut app, pos2(40., 400.), pos2(340., 400.));
+        assert_eq!(app.song.lanes[0].sample.as_ref().unwrap().start, 250);
+        app.view = View::Mixer;
+        drag(&mut app, pos2(82., 410.), pos2(82., 516.));
+        assert!((47..=53).contains(&app.song.lanes[0].level));
+        drag(&mut app, pos2(1176., 335.), pos2(1176., 516.));
+        assert!((47..=53).contains(&app.song.master));
+        let mute = pos2(62., 264.);
+        drag(&mut app, mute, mute);
+        assert!(app.song.lanes[0].mute);
+    }
+
+    #[test]
+    fn place_edit_and_move_clip() {
+        let drag = gestures();
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
         let hit = pos2(146., 608.);
         drag(&mut app, hit, hit);
         assert_eq!(app.lane, 1);

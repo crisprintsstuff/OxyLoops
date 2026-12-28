@@ -1,8 +1,8 @@
 # OxyLoops
 
 OxyLoops is a clean-room digital audio workstation project. The native Rust
-prototype lets you build beats and chords, arrange linked patterns, draw volume
-fades and export a stereo loop. The original browser sequencer remains available.
+prototype lets you play local samples, build beats and chords, arrange linked
+patterns, mix eight lanes and export a stereo loop. The original browser sequencer remains available.
 
 ## Build and run the desktop app
 
@@ -42,14 +42,46 @@ has been exercised so far.
    edits the selected instrument in Song mode. Drag near a bar boundary to
    set a percentage of the lane level. The line interpolates between points.
 5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save as** creates a new
-   version 2 JSON file. **Open** also reads version 1 browser projects. The
+   version 3 JSON file. **Open** also reads v1 browser and v2 desktop files. The
    browser only reads version 1. Use a fresh filename for each save or export.
    There is no autosave. **Export song WAV** renders all active bars as
    48 kHz 16-bit stereo, even while auditioning a pattern.
 
+## Sampler
+
+Select a lane in **Sampler**, then drop a WAV onto the window or choose
+**Import WAV**. A dot marks each lane that has a recording. The new voice
+uses that lane's notes and linked clips. In **Arrange**, click **Edit WAV** on
+a sampled lane to return to its controls.
+
+- Drag near either waveform boundary or type source frame numbers. The In
+  frame is included and the Out frame is excluded. The overview combines
+  both channels and stays in source order even when **Reverse** is active.
+- Set fades in playback milliseconds and tune in semitones. Changing pitch
+  also changes speed. Stop transport to **Audition region** independently
+  of the mixer. **Reset region** clears trim, reverse and fades. **Restore
+  synth** removes the imported sound from that lane.
+- Drum steps play the selected region as one-shots. Bass and Keys pitch the
+  sample up from the lowest key and cut playback at the end of each note.
+- Use mono or stereo WAV up to 10 seconds and 12 MiB, at 8–96 kHz. Supported
+  inputs are PCM 8/16/24/32-bit and 32-bit float. Imported audio is stored at
+  the source rate in 16-bit PCM. The source file stays unchanged.
+
+**Before sharing a project**, remember that version 3 embeds the entire
+recording, including audio outside the trimmed region. You can move the
+original WAV after saving. Projects are limited to 48 MiB.
+
+## Mixer
+
+Drag the eight colored faders or type percentages. Double-click a fader to
+reset it. Level, pan, mute and solo are shared with **Arrange**. The master
+fader adjusts final playback and export after the mix's soft limiter. The
+stereo meters show post-fader peaks from 1,024-frame windows during playback.
+A lane can exceed 0 dBFS before limiting.
+
 This prototype renders edits on a worker thread. Long projects can take
-longer to update during playback. Instrument lanes are fixed. Recorded audio,
-sample import, external plugins and MIDI devices are future work.
+longer to update during playback. Instrument lanes are fixed. Live recording,
+external plugins and MIDI devices are future work.
 
 ## Browser prototype
 
@@ -85,5 +117,5 @@ python3 scripts/build.py
 The first build needs access to the Rust package registry. The app itself makes
 no network requests. Only the source is tracked.
 
-See the [roadmap](docs/ROADMAP.md), [native design proposal](docs/rfcs/0002-native-arranger.md)
+See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arranger.md), [sampler and mixer](docs/rfcs/0003-sampler-mixer.md)
 and [contribution guide](CONTRIBUTING.md).

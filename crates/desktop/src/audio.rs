@@ -3,7 +3,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use oxyloops_engine::RATE;
-use oxyloops_song::Song;
+use oxyloops_song::{Levels, Song, WINDOW};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -15,8 +15,11 @@ struct Transport {
     samples: Vec<f32>,
     cursor: f64,
     running: bool,
-    preview: Vec<f32>,
+    preview: Vec<[f32; 2]>,
+    meters: Vec<Levels>,
     preview_position: f64,
+    preview_id: u64,
+    preparing: bool,
 }
 impl Transport {
     fn replace(&mut self, samples: Vec<f32>) -> Vec<f32> {
@@ -41,7 +44,13 @@ impl Transport {
                     .get(self.preview_position as usize)
                     .copied()
                     .unwrap_or_default();
-                frame.fill(T::from_sample(sample * 0.55));
+                if channels == 1 {
+                    frame[0] = T::from_sample((sample[0] + sample[1]) * 0.275)
+                } else {
+                    frame[0] = T::from_sample(sample[0] * 0.55);
+                    frame[1] = T::from_sample(sample[1] * 0.55);
+                    frame[2..].fill(T::EQUILIBRIUM);
+                }
                 self.preview_position += ratio;
             }
             return;
@@ -109,6 +118,7 @@ pub struct Audio {
     device: Option<Stream>,
     failed: Arc<AtomicBool>,
     state: Shared,
+    auditions: mpsc::Sender<(u64, Song, usize, u8)>,
     jobs: mpsc::Sender<(Song, Option<usize>)>,
 }
 impl Audio {
@@ -125,12 +135,35 @@ impl Audio {
         std::thread::spawn(move || {
             while let Ok(job) = rx.recv() {
                 let (song, bank) = rx.try_iter().last().unwrap_or(job);
-                let samples = song.render(bank);
-                let old = shared.lock().unwrap().replace(samples);
+                let mix = song.mix(bank);
+                let mut state = shared.lock().unwrap();
+                let old = (
+                    state.replace(mix.samples),
+                    std::mem::replace(&mut state.meters, mix.meters),
+                );
+                drop(state);
                 drop(old);
             }
         });
+        // Auditions must not queue behind a long arrangement render.
+        let (auditions, rx) = mpsc::channel::<(u64, Song, usize, u8)>();
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let (id, song, index, pitch) = rx.try_iter().last().unwrap_or(job);
+                let samples = song.preview(index, pitch);
+                let mut t = shared.lock().unwrap();
+                if t.preview_id == id {
+                    t.preparing = false;
+                    t.preview_position = 0.;
+                    let old = std::mem::replace(&mut t.preview, samples);
+                    drop(t);
+                    drop(old);
+                }
+            }
+        });
         Self {
+            auditions,
             device,
             failed,
             state,
@@ -147,24 +180,47 @@ impl Audio {
     }
     pub fn audition(&self, song: &Song, lane: usize, pitch: u8) {
         if self.connected() && !self.status().0 {
-            let preview = song.preview(lane, pitch);
             let mut state = self.state.lock().unwrap();
-            state.preview_position = 0.;
-            let old = std::mem::replace(&mut state.preview, preview);
+            state.preview_id += 1;
+            state.preparing = true;
+            let id = state.preview_id;
             drop(state);
-            drop(old);
+            let _ = self.auditions.send((id, song.clone(), lane, pitch));
         }
     }
     pub fn toggle(&self) {
         if self.connected() {
             let mut state = self.state.lock().unwrap();
             state.running = !state.running;
+            state.preview_id += 1;
+            state.preparing = false;
             state.preview_position = state.preview.len() as f64;
         }
     }
     pub fn status(&self) -> (bool, f32) {
         let s = self.state.lock().unwrap();
         (s.running && self.connected(), s.phase() as f32)
+    }
+    pub fn levels(&self) -> Levels {
+        let s = self.state.lock().unwrap();
+        if !s.running {
+            return Levels::default();
+        }
+        s.meters
+            .get(s.cursor as usize / WINDOW)
+            .copied()
+            .unwrap_or_default()
+    }
+    pub fn preview_phase(&self) -> Option<f32> {
+        let s = self.state.lock().unwrap();
+        if s.preparing {
+            return Some(0.);
+        }
+        if !s.running && s.preview_position < s.preview.len() as f64 {
+            Some((s.preview_position / s.preview.len() as f64) as f32)
+        } else {
+            None
+        }
     }
     pub fn seek(&self, phase: f32) {
         let mut s = self.state.lock().unwrap();
@@ -173,6 +229,8 @@ impl Audio {
     pub fn stop(&self) {
         let mut s = self.state.lock().unwrap();
         s.running = false;
+        s.preview_id += 1;
+        s.preparing = false;
         s.preview_position = s.preview.len() as f64;
         s.cursor = 0.;
     }

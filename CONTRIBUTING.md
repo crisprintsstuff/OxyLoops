@@ -43,3 +43,8 @@ Use a fresh output path for screenshots. On headless Linux use
 Capture mode disables audio device initialization. With a configured output,
 `cargo test -p oxyloops-desktop device_smoke_test -- --ignored` verifies
 callback progress with a silent buffer. Physical listening tests are separate.
+
+To inspect the sampler or mixer, add `--sampler` or `--mixer` to the native
+screenshot command. A project JSON can be passed before either option.
+Use a synthetic source for visuals. Check that projects still play after
+the source WAV moves and that newly introduced DSP matches the meter tests.
