@@ -1343,3 +1343,171 @@ mod live {
         }
     }
 }
+
+#[test]
+fn piano_roll_note_ops_preserve_validation_and_prevent_overlaps() {
+    let mut song = Song::default();
+    let ch = ch_id(&song, 7);
+
+    // place_note clamps fields, truncates before later same-(slide, pitch) note, and trims earlier overlap.
+    let k1 = song
+        .place_note(
+            0,
+            ch,
+            Note {
+                tick: 0,
+                pitch: 60,
+                length: 48,
+                velocity: 90,
+                pan: -10,
+                slide: false,
+            },
+        )
+        .unwrap();
+    let k2 = song
+        .place_note(
+            0,
+            ch,
+            Note {
+                tick: 72,
+                pitch: 60,
+                length: 48,
+                velocity: 80,
+                pan: 20,
+                slide: false,
+            },
+        )
+        .unwrap();
+    song.validate().unwrap();
+    // Overlapping earlier note trims the previous note right edge.
+    let k_mid = song
+        .place_note(
+            0,
+            ch,
+            Note {
+                tick: 24,
+                pitch: 60,
+                length: 100,
+                velocity: 85,
+                pan: 0,
+                slide: false,
+            },
+        )
+        .unwrap();
+    song.validate().unwrap();
+    let notes = song.patterns[0].notes(ch);
+    assert_eq!(notes.iter().find(|n| n.key() == k1).unwrap().length, 24);
+    assert_eq!(notes.iter().find(|n| n.key() == k_mid).unwrap().length, 48);
+    assert_eq!(notes.iter().find(|n| n.key() == k2).unwrap().length, 48);
+
+    // Slide note on the same pitch does NOT block resize_note_right of a regular note.
+    let k_slide = song
+        .place_note(
+            0,
+            ch,
+            Note {
+                tick: 48,
+                pitch: 60,
+                length: 24,
+                velocity: 75,
+                pan: 0,
+                slide: true,
+            },
+        )
+        .unwrap();
+    song.validate().unwrap();
+    assert_eq!(song.resize_note_right(0, ch, k_mid, 120), Some(48)); // stopped by k2 at 72, not k_slide at 48
+    assert!(
+        song.patterns[0]
+            .notes(ch)
+            .iter()
+            .any(|n| n.key() == k_slide)
+    );
+    song.validate().unwrap();
+
+    // resize_note_left_from uses base_notes and stops at previous same-(slide, pitch) note end.
+    let base = song.patterns[0].notes(ch).to_vec();
+    let k2_left = song.resize_note_left_from(0, ch, &base, k2, 0).unwrap();
+    assert_eq!(k2_left.0, 72); // blocked by k_mid ending at 72
+    let k_mid_left = song.resize_note_left_from(0, ch, &base, k_mid, 12).unwrap();
+    assert_eq!(k_mid_left.0, 24); // blocked by k1 ending at 24
+    song.validate().unwrap();
+    // Moving k1's right edge back opens space for a left resize without overlap.
+    assert_eq!(song.resize_note_right(0, ch, k1, 12), Some(12));
+    let base_opened = song.patterns[0].notes(ch).to_vec();
+    let k_mid_opened = song
+        .resize_note_left_from(0, ch, &base_opened, k_mid, 12)
+        .unwrap();
+    assert_eq!(k_mid_opened.0, 12);
+    assert_eq!(
+        song.patterns[0]
+            .notes(ch)
+            .iter()
+            .find(|n| n.key() == k_mid_opened)
+            .unwrap()
+            .length,
+        60
+    );
+    song.validate().unwrap();
+
+    // Moving a chord clamps rigidly at pattern and MIDI boundaries.
+    let chord_a = song
+        .place_note(
+            0,
+            ch,
+            Note {
+                tick: 120,
+                pitch: 64,
+                length: 24,
+                velocity: 85,
+                pan: 0,
+                slide: false,
+            },
+        )
+        .unwrap();
+    let chord_b = song
+        .place_note(
+            0,
+            ch,
+            Note {
+                tick: 144,
+                pitch: 125,
+                length: 48,
+                velocity: 85,
+                pan: 0,
+                slide: false,
+            },
+        )
+        .unwrap();
+    let base_chord = song.patterns[0].notes(ch).to_vec();
+    let moved = song.move_notes_from(0, ch, &base_chord, &[chord_a, chord_b], 100, 10, false);
+    assert_eq!(moved, vec![(120, 66, false), (144, 127, false)]);
+    song.validate().unwrap();
+
+    // Non-destructive drag across an unselected note restores the unselected note when moved past.
+    let moved_past = song.move_notes_from(0, ch, &base_chord, &[chord_a], -100, -4, false);
+    assert_eq!(moved_past.len(), 1);
+    song.validate().unwrap();
+    let restored = song.move_notes_from(0, ch, &base_chord, &[chord_a], 0, 0, false);
+    assert_eq!(restored, vec![chord_a]);
+    assert_eq!(song.patterns[0].notes(ch), base_chord.as_slice());
+
+    // Zero-movement Shift-copy leaves project unchanged; nonzero duplicate_notes clones cleanly.
+    let same = song.move_notes_from(0, ch, &base_chord, &[chord_a], 0, 0, true);
+    assert_eq!(same, vec![chord_a]);
+    assert_eq!(song.patterns[0].notes(ch).len(), base_chord.len());
+    let dup = song.duplicate_notes(0, ch, &[chord_a], 24);
+    assert_eq!(dup, vec![(144, 64, false)]);
+    song.validate().unwrap();
+
+    // toggle_notes_slide resolves overlap when flipping onto a pitch occupied by the opposite flag.
+    let toggled = song.toggle_notes_slide(0, ch, &[k_slide]);
+    assert_eq!(toggled, vec![(48, 60, false)]);
+    song.validate().unwrap();
+
+    // delete_notes removes matching notes and prunes empty tracks.
+    let all_keys: Vec<NoteKey> = song.patterns[0].notes(ch).iter().map(|n| n.key()).collect();
+    song.delete_notes(0, ch, &all_keys);
+    assert!(!song.patterns[0].tracks.contains_key(&ch));
+    song.validate().unwrap();
+}

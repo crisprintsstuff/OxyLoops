@@ -145,9 +145,15 @@ pub struct Note {
     pub slide: bool,
 }
 
+pub type NoteKey = (u32, u8, bool);
+
 impl Note {
     pub fn covers(self, tick: u32, pitch: u8) -> bool {
         self.pitch == pitch && (self.tick..self.tick.saturating_add(self.length)).contains(&tick)
+    }
+
+    pub fn key(self) -> NoteKey {
+        (self.tick, self.pitch, self.slide)
     }
 }
 
@@ -1158,6 +1164,270 @@ impl Song {
         });
     }
 
+    pub fn place_note(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        note: Note,
+    ) -> Option<NoteKey> {
+        let pat = self.patterns.get_mut(pattern_idx)?;
+        let max_ticks = pat.ticks() as u32;
+        if note.tick >= max_ticks || note.pitch > MAX_PITCH {
+            return None;
+        }
+        let existing = pat.notes(channel_id).to_vec();
+        let next = existing
+            .iter()
+            .filter(|n| n.slide == note.slide && n.pitch == note.pitch && n.tick > note.tick)
+            .map(|n| n.tick)
+            .min()
+            .unwrap_or(max_ticks);
+        let placed = Note {
+            tick: note.tick,
+            pitch: note.pitch,
+            length: note
+                .length
+                .max(1)
+                .min(next.saturating_sub(note.tick))
+                .max(1),
+            velocity: note.velocity.clamp(1, 100),
+            pan: note.pan.clamp(-100, 100),
+            slide: note.slide,
+        };
+        let key = placed.key();
+        let merged = resolve_channel_overlaps(existing, vec![placed], max_ticks);
+        pat.tracks.insert(channel_id, merged);
+        Some(key)
+    }
+
+    pub fn delete_notes(&mut self, pattern_idx: usize, channel_id: u32, keys: &[NoteKey]) {
+        let Some(pat) = self.patterns.get_mut(pattern_idx) else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let remove: HashSet<NoteKey> = keys.iter().copied().collect();
+        if let Some(notes) = pat.tracks.get_mut(&channel_id) {
+            notes.retain(|n| !remove.contains(&n.key()));
+        }
+        pat.prune_empty();
+    }
+
+    pub fn resize_note_right(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        key: NoteKey,
+        new_end_tick: u32,
+    ) -> Option<u32> {
+        let pat = self.patterns.get_mut(pattern_idx)?;
+        let max_ticks = pat.ticks() as u32;
+        let notes = pat.tracks.get_mut(&channel_id)?;
+        let idx = notes.iter().position(|n| n.key() == key)?;
+        let target = notes[idx];
+        let next = notes
+            .iter()
+            .enumerate()
+            .filter(|&(i, n)| {
+                i != idx
+                    && n.slide == target.slide
+                    && n.pitch == target.pitch
+                    && n.tick > target.tick
+            })
+            .map(|(_, n)| n.tick)
+            .min()
+            .unwrap_or(max_ticks);
+        let new_end = new_end_tick.clamp(target.tick.saturating_add(1), next.max(target.tick + 1));
+        let new_len = new_end - target.tick;
+        notes[idx].length = new_len;
+        Some(new_len)
+    }
+
+    pub fn resize_note_left_from(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        base_notes: &[Note],
+        orig_key: NoteKey,
+        new_start_tick: u32,
+    ) -> Option<NoteKey> {
+        let pat = self.patterns.get_mut(pattern_idx)?;
+        let max_ticks = pat.ticks() as u32;
+        let orig = *base_notes.iter().find(|n| n.key() == orig_key)?;
+        let orig_end = orig.tick.saturating_add(orig.length).min(max_ticks);
+        let prev_end = base_notes
+            .iter()
+            .filter(|n| {
+                n.key() != orig_key
+                    && n.slide == orig.slide
+                    && n.pitch == orig.pitch
+                    && n.tick < orig.tick
+            })
+            .map(|n| n.tick.saturating_add(n.length))
+            .max()
+            .unwrap_or(0);
+        let min_start = prev_end.min(orig_end.saturating_sub(1));
+        let new_start = new_start_tick.clamp(min_start, orig_end.saturating_sub(1));
+        let updated = Note {
+            tick: new_start,
+            length: orig_end - new_start,
+            ..orig
+        };
+        let key = updated.key();
+        let unselected: Vec<Note> = base_notes
+            .iter()
+            .copied()
+            .filter(|n| n.key() != orig_key)
+            .collect();
+        let merged = resolve_channel_overlaps(unselected, vec![updated], max_ticks);
+        pat.tracks.insert(channel_id, merged);
+        Some(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_notes_from(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        base_notes: &[Note],
+        selected_keys: &[NoteKey],
+        dtick: i64,
+        dpitch: i32,
+        duplicate: bool,
+    ) -> Vec<NoteKey> {
+        let Some(pat) = self.patterns.get_mut(pattern_idx) else {
+            return Vec::new();
+        };
+        let max_ticks = pat.ticks() as u32;
+        let sel_set: HashSet<NoteKey> = selected_keys.iter().copied().collect();
+        let mut unselected = Vec::new();
+        let mut selected = Vec::new();
+        for &n in base_notes {
+            if sel_set.contains(&n.key()) {
+                selected.push(n);
+                if duplicate {
+                    unselected.push(n);
+                }
+            } else {
+                unselected.push(n);
+            }
+        }
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        if duplicate && dtick == 0 && dpitch == 0 {
+            return selected.iter().map(|n| n.key()).collect();
+        }
+        let min_dt = selected
+            .iter()
+            .map(|n| -(i64::from(n.tick)))
+            .max()
+            .unwrap_or(0);
+        let max_dt = selected
+            .iter()
+            .map(|n| i64::from(max_ticks) - i64::from(n.tick.saturating_add(n.length)))
+            .min()
+            .unwrap_or(0);
+        let dt = dtick.clamp(min_dt.min(max_dt), max_dt.max(min_dt));
+        let min_dp = selected
+            .iter()
+            .map(|n| -i32::from(n.pitch))
+            .max()
+            .unwrap_or(0);
+        let max_dp = selected
+            .iter()
+            .map(|n| i32::from(MAX_PITCH) - i32::from(n.pitch))
+            .min()
+            .unwrap_or(0);
+        let dp = dpitch.clamp(min_dp.min(max_dp), max_dp.max(min_dp));
+
+        let moved: Vec<Note> = selected
+            .into_iter()
+            .map(|n| Note {
+                tick: (i64::from(n.tick) + dt).clamp(0, i64::from(max_ticks - 1)) as u32,
+                pitch: (i32::from(n.pitch) + dp).clamp(0, i32::from(MAX_PITCH)) as u8,
+                ..n
+            })
+            .collect();
+        let candidate_keys: HashSet<NoteKey> = moved.iter().map(|n| n.key()).collect();
+        let merged = resolve_channel_overlaps(unselected, moved, max_ticks);
+        let result_keys: Vec<NoteKey> = merged
+            .iter()
+            .map(|n| n.key())
+            .filter(|k| candidate_keys.contains(k))
+            .collect();
+        if merged.is_empty() {
+            pat.tracks.remove(&channel_id);
+        } else {
+            pat.tracks.insert(channel_id, merged);
+        }
+        result_keys
+    }
+
+    pub fn toggle_notes_slide(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        keys: &[NoteKey],
+    ) -> Vec<NoteKey> {
+        let Some(pat) = self.patterns.get_mut(pattern_idx) else {
+            return Vec::new();
+        };
+        let max_ticks = pat.ticks() as u32;
+        let sel_set: HashSet<NoteKey> = keys.iter().copied().collect();
+        let mut unselected = Vec::new();
+        let mut selected = Vec::new();
+        for &n in pat.notes(channel_id) {
+            if sel_set.contains(&n.key()) {
+                selected.push(n);
+            } else {
+                unselected.push(n);
+            }
+        }
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let target_slide = !selected.iter().all(|n| n.slide);
+        for n in &mut selected {
+            n.slide = target_slide;
+        }
+        let candidate_keys: HashSet<NoteKey> = selected.iter().map(|n| n.key()).collect();
+        let merged = resolve_channel_overlaps(unselected, selected, max_ticks);
+        let result_keys: Vec<NoteKey> = merged
+            .iter()
+            .map(|n| n.key())
+            .filter(|k| candidate_keys.contains(k))
+            .collect();
+        pat.tracks.insert(channel_id, merged);
+        result_keys
+    }
+
+    pub fn duplicate_notes(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        keys: &[NoteKey],
+        shift_ticks: u32,
+    ) -> Vec<NoteKey> {
+        let Some(base) = self
+            .patterns
+            .get(pattern_idx)
+            .map(|p| p.notes(channel_id).to_vec())
+        else {
+            return Vec::new();
+        };
+        self.move_notes_from(
+            pattern_idx,
+            channel_id,
+            &base,
+            keys,
+            i64::from(shift_ticks),
+            0,
+            true,
+        )
+    }
+
     pub fn audible(&self, index: usize) -> bool {
         let Some(ch) = self.channels.get(index) else {
             return false;
@@ -1782,6 +2052,88 @@ fn tone(generator: Generator, pitch: u8, ch: &Channel, length: usize) -> Vec<f32
     (0..length)
         .map(|i| tone_sample(is_bass, i, length, omega * i as f32, decay, true))
         .collect()
+}
+
+fn clamp_note(n: Note, max_ticks: u32) -> Option<Note> {
+    if max_ticks == 0 || n.tick >= max_ticks || n.pitch > MAX_PITCH {
+        return None;
+    }
+    let length = n.length.max(1).min(max_ticks - n.tick);
+    Some(Note {
+        tick: n.tick,
+        pitch: n.pitch,
+        length,
+        velocity: n.velocity.clamp(1, 100),
+        pan: n.pan.clamp(-100, 100),
+        slide: n.slide,
+    })
+}
+
+fn resolve_channel_overlaps(
+    unselected: Vec<Note>,
+    selected: Vec<Note>,
+    max_ticks: u32,
+) -> Vec<Note> {
+    let mut sel_raw: Vec<Note> = selected
+        .into_iter()
+        .filter_map(|n| clamp_note(n, max_ticks))
+        .collect();
+    sel_raw.sort_by_key(|n| (n.slide, n.pitch, n.tick, n.length));
+
+    let mut sel_clean: Vec<Note> = Vec::with_capacity(sel_raw.len());
+    for note in sel_raw {
+        if let Some(prev) = sel_clean.last_mut()
+            && prev.slide == note.slide
+            && prev.pitch == note.pitch
+        {
+            if prev.tick == note.tick {
+                *prev = note;
+                continue;
+            }
+            let prev_end = prev.tick.saturating_add(prev.length);
+            if prev_end > note.tick {
+                prev.length = note.tick - prev.tick;
+                if prev.length == 0 {
+                    sel_clean.pop();
+                }
+            }
+        }
+        sel_clean.push(note);
+    }
+
+    let mut out = Vec::with_capacity(unselected.len() + sel_clean.len());
+    for raw in unselected {
+        let Some(mut u) = clamp_note(raw, max_ticks) else {
+            continue;
+        };
+        let mut keep = true;
+        for s in &sel_clean {
+            if s.slide != u.slide || s.pitch != u.pitch {
+                continue;
+            }
+            let s_end = s.tick.saturating_add(s.length);
+            let u_end = u.tick.saturating_add(u.length);
+            if s.tick <= u.tick && s_end >= u_end {
+                keep = false;
+                break;
+            } else if s.tick > u.tick && s.tick < u_end {
+                u.length = s.tick - u.tick;
+            } else if s.tick <= u.tick && s_end > u.tick {
+                if s_end >= u_end {
+                    keep = false;
+                    break;
+                }
+                u.tick = s_end;
+                u.length = u_end - s_end;
+            }
+        }
+        if keep && u.length > 0 {
+            out.push(u);
+        }
+    }
+    out.extend(sel_clean);
+    out.sort_by_key(|n| (n.tick, n.pitch, n.slide));
+    out
 }
 
 #[cfg(test)]

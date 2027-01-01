@@ -52,6 +52,8 @@ tests.
 
 For the library view, use `--library /path/to/test-folder --screenshot target/library.png`.
 For the docked browser sidebar, use `--browser /path/to/test-folder --screenshot target/browser.png`.
+For the 128-note Piano Roll view, use `--pianoroll --screenshot target/pianoroll.png`
+(or `--pianoroll pan` to open directly on the per-note Pan lane).
 Use synthetic WAV files and inspect the output for private path information.
 For the audio settings modal, use `--audio --screenshot target/audio.png`.
 For a mixer or synth comparison, run the dry benchmark above, then repeat with

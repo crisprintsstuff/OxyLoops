@@ -28,10 +28,17 @@ has been exercised so far.
    one 1-bar pattern (**Pattern 1**) placed in bar 1 on **Track 1**. Use
    **+ Channel**, **Dup**, **Up**, **Down** and **Del** to manage up to 32
    channels. Switch between **Step sequencer** and **Piano roll** on any
-   channel (including drums and samplers). Use **Focus editor** for more room.
-   Click a channel name or piano key to audition live. Set **Len** in
-   sixteenth notes before adding notes in the piano roll. The velocity strip
-   edits all notes starting at that step in the selected channel.
+   channel (including drums and samplers). Use **Focus editor** (or launch
+   with `cargo run --release -- --pianoroll`) for a taller canvas. Click a
+   channel name or piano key to audition live. In the 128-note **Piano roll**,
+   choose **Snap** (`Bar`–`1/32T` triplets or `Off`), set note **Len** in ticks
+   (`12` = 1/16, `16` = 1/8T, `48` = beat), zoom horizontally/vertically with
+   `-` / `+` (or Ctrl/Cmd+scroll and Alt+scroll), toggle **Ghosts** and **Draw
+   slide**, click empty space to add a note, right-click to delete,
+   double-click to toggle slide, drag edges to resize, drag empty space to
+   box-select, Shift-drag to copy, use Arrow keys to transpose/nudge
+   (`Shift+Up/Down` by octave), `Ctrl/Cmd+A` to select all, and switch between
+   per-note **Velocity** and **Pan** lanes (`--pianoroll pan`).
 2. **Space** plays or pauses. **Stop** rewinds. Click a bar number to seek.
    Drag numeric fields or click to type. **Pattern** loops the active pattern
    across all channels. **Song** loops the arrangement.

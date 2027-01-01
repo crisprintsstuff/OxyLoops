@@ -1,5 +1,5 @@
 # RFC 0007 — Deep piano roll, sampler envelopes, choke groups and 3-oscillator synth
-Draft for review
+Draft for review (Part 1 merged in PR #8; Part 2 under review)
 
 ## Motivation
 Version 5 songs store notes at 1/16-step resolution across two octaves (`0..=23`),
@@ -14,7 +14,7 @@ playback and offline WAV export.
 Split delivery into two pull requests sharing a single **version 6 JSON** schema
 so the saved format does not churn:
 
-- **Part 1 (PR 7a — v6 schema, choke groups, DAHDSR, 3-Osc Synth & Instrument UI)**:
+- **Part 1 (PR #8 — merged — v6 schema, choke groups, DAHDSR, 3-Osc Synth & Instrument UI)**:
   - **Version 6 JSON** (`crates/song/src/lib.rs`):
     - `192` ticks per bar (`12` ticks per 16th step, cleanly divisible by 3 for
       triplets and 4 for straight subdivisions).
@@ -58,22 +58,30 @@ so the saved format does not churn:
     reusable DAHDSR curve display, sampler envelope controls, and the 3-Osc
     Synth editor with painted mini waveform icons.
 
-- **Part 2 (PR 7b — Deep 128-note zoomable Piano Roll UI)**:
-  - Expand the Piano Roll editor from the temporary 24-row step-grid view to a
-    full 128-note zoomable, scrollable canvas with triplet/sub-step snap,
-    drag-resize note edges, multi-select/move/delete, ghost notes from other
-    channels in the active pattern, slide-note toggle, and per-note velocity and
-    pan lanes editing the v6 schema introduced in Part 1.
+- **Part 2 (PR 7b — under review — Deep 128-note zoomable Piano Roll UI)**:
+  - Expand the Piano Roll editor to a full 128-note zoomable, scrollable canvas
+    (`crates/desktop/src/ui/pianoroll.rs`) with synchronized pinned ruler and
+    piano keys, triplet/sub-step snap (`Bar`–`1/32T` & `Off`), drag-resize on
+    left/right note edges, marquee/Shift multi-select, move/copy-drag,
+    transpose/nudge keyboard shortcuts, ghost notes from other channels in the
+    active pattern, slide-note drawing/toggling with vector triangle icons, and
+    per-note **Velocity** and **Pan** lanes editing the v6 schema introduced in
+    Part 1.
+  - Overlap-safe editing helpers on `Song` (`place_note`, `delete_notes`,
+    `resize_note_right`, `resize_note_left_from`, `move_notes_from`,
+    `toggle_notes_slide`, `duplicate_notes`).
+  - Session-only UI preferences (snap, horizontal/vertical zoom, ghost toggle,
+    lane choice, selection) stay outside project JSON.
 
 ## Tradeoffs and open questions
 - Retaining `phrase_cache` for plain straight-step channels keeps legacy project
   export fast while stateful channels pay only for the voices they use.
 - Per-channel choke groups follow single-group `cut`/`cut_by` semantics; multi-group
   choke matrices are deferred until requested.
-- Piano roll editing stays at 24 rows (centered at `default_pitch()`) and 1/16
-  quantization until Part 2 lands, even though the engine and v6 file format
-  already support full `0..=127` MIDI pitches, 12-tick triplets, slides and
-  per-note pan.
+- Piano roll notes remain non-overlapping per `(slide, pitch)` tuple; right/left
+  edge drags stop at neighbor boundaries while note placement/moves trim or
+  drop overlapped unselected notes. Multi-channel editing inside one Piano Roll
+  canvas (editing ghost notes directly) is deferred.
 - Sampler pitch transposition uses linear interpolation without antialiasing
   oversampling; very high upward transpositions or extreme filter resonances
   may warrant oversampling in a future RFC.

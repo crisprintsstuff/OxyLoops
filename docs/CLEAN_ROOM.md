@@ -117,3 +117,18 @@ original presets (`Init Saw`, `Sub Bass`, `Warm Pad`, `Pluck Lead`).
   code or recordings were added. Tests cover v5 migration and v6 round trips,
   audible-only choke groups, DAHDSR shaping, synth presets and filter modes,
   slides/triplets/per-note pan, live-to-offline parity and Instrument UI state.
+
+## Deep 128-note zoomable Piano Roll UI
+
+RFC 0007 part 2 replaces the temporary 24-row Piano Roll step grid with a full
+128-note (`0..=127`) 2D scrollable and zoomable canvas
+(`crates/desktop/src/ui/pianoroll.rs`) built directly with egui primitives on
+top of the existing version 6 JSON schema (no schema change and no new
+dependencies). It adds pinned live-synced ruler and piano keys, triplet/sub-step
+snap (`Bar`–`1/32T` and `Off`), overlap-safe `Song` note editing helpers
+(`place_note`, `delete_notes`, `resize_note_right`, `resize_note_left_from`,
+`move_notes_from`, `toggle_notes_slide`, `duplicate_notes`), marquee and Shift
+multi-select, ghost notes, vector slide-note icons, and per-note **Velocity**
+and **Pan** lanes. All view preferences stay session-only. Tests cover
+overlap-safe note edits, boundary clamping, keyboard shortcuts, undo/redo,
+ghost/slide rendering, and session-only isolation.
