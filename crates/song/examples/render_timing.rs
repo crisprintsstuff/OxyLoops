@@ -1,6 +1,6 @@
 //! Synthetic stress input for measuring render work. No audio device or file.
 use oxyloops_song::{
-    Note, Song,
+    Clip, Note, Song,
     effects::{Effect, Insert},
     realtime::{BLOCK, Command, LiveEngine},
 };
@@ -8,26 +8,41 @@ use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
+
 fn main() {
     let mut song = Song::default();
-    for (index, lane) in song.lanes.iter_mut().enumerate() {
-        for bank in &mut lane.patterns {
-            for step in 0..16 {
-                bank.push(Note {
+    song.patterns.clear();
+    song.clips.clear();
+    for p in 0..4 {
+        let pat_idx = song.add_pattern(1).unwrap();
+        for ch in &song.channels {
+            let notes = (0..16)
+                .map(|step| Note {
                     step,
                     pitch: 0,
                     length: 1,
                     velocity: 100,
-                });
-            }
+                })
+                .collect();
+            song.patterns[pat_idx].tracks.insert(ch.id, notes);
         }
-        for (i, clip) in lane.clips.iter_mut().enumerate() {
-            *clip = Some(i % 4);
-        }
-        if index == 0 {
-            lane.volume.start = 0;
-        }
+        let _ = p;
     }
+    for bar in 0..32 {
+        let id = song.alloc_id();
+        let pat_id = song.patterns[bar % 4].id;
+        song.clips.push(Clip {
+            id,
+            pattern_id: pat_id,
+            track: bar % 4,
+            start_step: bar * 16,
+            length_steps: 16,
+            offset_steps: 0,
+            muted: false,
+        });
+    }
+    song.channels[0].volume.set(0, 0);
+
     if std::env::args().any(|arg| arg == "--effects") {
         let mut settings = Effect::DEFAULTS;
         settings[0] = Effect::Eq {

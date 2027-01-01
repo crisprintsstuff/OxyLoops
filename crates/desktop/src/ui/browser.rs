@@ -43,7 +43,9 @@ impl Studio {
             return;
         }
         let mut load = false;
+        let mut add_new = false;
         let mut stop = false;
+        let ch_idx = self.channel.min(self.song.channels.len().saturating_sub(1));
         ui.columns(2, |columns| {
             if file_list(&mut columns[0], lib) {
                 if stopped {
@@ -56,10 +58,10 @@ impl Studio {
             ui.horizontal(|ui| {
                 ui.label("Destination");
                 ComboBox::from_id_salt("destination")
-                    .selected_text(NAMES[self.lane])
+                    .selected_text(&self.song.channels[ch_idx].name)
                     .show_ui(ui, |ui| {
-                        for (id, name) in NAMES.iter().enumerate() {
-                            ui.selectable_value(&mut self.lane, id, *name);
+                        for (id, ch) in self.song.channels.iter().enumerate() {
+                            ui.selectable_value(&mut self.channel, id, &ch.name);
                         }
                     });
                 ui.checkbox(&mut lib.auto, "Auto-preview");
@@ -68,7 +70,8 @@ impl Studio {
             if let Some(msg) = &lib.error {
                 ui.colored_label(COLORS[1], msg);
             } else if let Some(sample) = &lib.sample {
-                let color = COLORS[self.lane];
+                let target = &self.song.channels[ch_idx];
+                let color = COLORS[target.color % 8];
                 ui.add(Label::new(RichText::new(&sample.name).size(20.).color(color)).truncate());
                 let duration = sample.frames() as f32 / sample.rate as f32;
                 let mode = if sample.channels == 1 {
@@ -96,13 +99,19 @@ impl Studio {
                         .add_enabled(phase.is_some(), Button::new("Stop"))
                         .clicked();
                     load = ui
-                        .add(accent(&format!("Load into {}", NAMES[self.lane]), color))
+                        .add(accent(&format!("Load into {}", target.name), color))
+                        .clicked();
+                    add_new = ui
+                        .add_enabled(
+                            self.song.channels.len() < oxyloops_song::MAX_CHANNELS,
+                            Button::new("New channel"),
+                        )
                         .clicked();
                 });
                 if !stopped {
                     ui.colored_label(DIM, "Stop song playback to preview files.");
                 }
-                if let Some(old) = &self.song.lanes[self.lane].sample {
+                if let Some(old) = &target.sample {
                     ui.add(Label::new(format!("Replaces {}", old.name)).truncate());
                 }
                 ui.add_space(12.);
@@ -123,11 +132,22 @@ impl Studio {
             self.audio.stop();
         }
         if let Some(sample) = &lib.sample {
-            if load {
+            if add_new {
                 self.audio.stop();
-                self.song.lanes[self.lane].sample = Some(sample.clone());
+                if let Some(idx) = self.song.add_sample_channel(sample.clone()) {
+                    self.channel = idx;
+                    self.view = View::Sampler;
+                    self.status = format!("Added sampler channel {}", self.song.channels[idx].name);
+                }
+            } else if load {
+                self.audio.stop();
+                let dest = self.channel.min(self.song.channels.len().saturating_sub(1));
+                self.song.channels[dest].sample = Some(sample.clone());
                 self.view = View::Sampler;
-                self.status = format!("Loaded {} into {}", sample.name, NAMES[self.lane]);
+                self.status = format!(
+                    "Loaded {} into {}",
+                    sample.name, self.song.channels[dest].name
+                );
             } else if play && stopped && !stop {
                 self.audio.audition_sample(sample.clone());
                 ui.ctx().request_repaint();

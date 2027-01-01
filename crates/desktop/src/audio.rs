@@ -4,7 +4,7 @@ use cpal::{
 };
 use oxyloops_engine::RATE;
 use oxyloops_song::{
-    LANES, Levels, Sample, Song,
+    Levels, MAX_CHANNELS, MAX_PATTERNS, Sample, Song, ZERO_LEVELS,
     realtime::{BLOCK, Command, LiveEngine, PreparedUpdate, UpdatePreparer},
 };
 use std::{
@@ -166,7 +166,7 @@ struct Telemetry {
     loop_frames: AtomicU64,
     preview_active: AtomicBool,
     preview_phase_bits: AtomicU32,
-    meters: [[AtomicU32; 2]; LANES + 1],
+    meters: [[AtomicU32; 2]; MAX_CHANNELS + 1],
     cpu_permille: AtomicU32,
     xruns: AtomicU64,
     callbacks: AtomicU64,
@@ -258,7 +258,7 @@ impl StreamRenderer {
         out: &mut [T],
         channels: usize,
     ) -> oxyloops_song::realtime::BlockReport {
-        let mut merged = Levels::default();
+        let mut merged = ZERO_LEVELS;
         let mut last = oxyloops_song::realtime::BlockReport {
             meters: merged,
             cursor: 0,
@@ -270,9 +270,9 @@ impl StreamRenderer {
             return last;
         }
         let merge = |dst: &mut Levels, src: &Levels| {
-            for bus in 0..=LANES {
-                for ch in 0..2 {
-                    dst[bus][ch] = dst[bus][ch].max(src[bus][ch]);
+            for (dst_bus, src_bus) in dst.iter_mut().zip(src) {
+                for (d, &s) in dst_bus.iter_mut().zip(src_bus) {
+                    *d = d.max(s);
                 }
             }
         };
@@ -342,7 +342,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
     let mut engine = LiveEngine::new(initial_song);
     engine.apply_command(Command::SetMode {
         pattern_mode: initial_mode.0,
-        bank: initial_mode.1 as u8,
+        pattern_index: initial_mode.1.min(MAX_PATTERNS - 1) as u8,
     });
     let mut renderer = StreamRenderer::new(engine, device_rate);
     let err_shared = shared.clone();
@@ -714,19 +714,19 @@ impl Audio {
         }
     }
 
-    pub fn refresh(&self, song: &Song, bank: Option<usize>) {
+    pub fn refresh(&self, song: &Song, pattern_index: Option<usize>) {
         if let Some(s) = &self.session
             && let Some(jobs) = &s.jobs
         {
             let _ = jobs.send(WorkerJob::Song(Box::new(song.clone())));
-            self.set_mode(bank.is_some(), bank.unwrap_or(0));
+            self.set_mode(pattern_index.is_some(), pattern_index.unwrap_or(0));
         }
     }
 
-    pub fn set_mode(&self, pattern_mode: bool, bank: usize) {
+    pub fn set_mode(&self, pattern_mode: bool, pattern_index: usize) {
         self.send(Command::SetMode {
             pattern_mode,
-            bank: bank.min(3) as u8,
+            pattern_index: pattern_index.min(MAX_PATTERNS - 1) as u8,
         });
     }
 
@@ -736,7 +736,7 @@ impl Audio {
         {
             let _ = jobs.send(WorkerJob::Song(Box::new(song.clone())));
             self.send(Command::LiveNoteOn {
-                lane: lane.min(LANES - 1) as u8,
+                lane: lane.min(MAX_CHANNELS - 1) as u8,
                 pitch: pitch.min(23),
                 velocity: 100,
                 dry: true,
@@ -746,7 +746,7 @@ impl Audio {
 
     pub fn audition_live(&self, lane: usize, pitch: u8, velocity: u8) {
         self.send(Command::AuditionNote {
-            lane: lane.min(LANES - 1) as u8,
+            lane: lane.min(MAX_CHANNELS - 1) as u8,
             pitch: pitch.min(23),
             velocity: velocity.min(100),
         });
@@ -762,7 +762,7 @@ impl Audio {
 
     pub fn live_note_on(&self, lane: usize, pitch: u8, velocity: u8) {
         self.send(Command::LiveNoteOn {
-            lane: lane.min(LANES - 1) as u8,
+            lane: lane.min(MAX_CHANNELS - 1) as u8,
             pitch: pitch.min(23),
             velocity: velocity.min(100),
             dry: false,
@@ -771,7 +771,7 @@ impl Audio {
 
     pub fn live_note_off(&self, lane: usize, pitch: u8) {
         self.send(Command::LiveNoteOff {
-            lane: lane.min(LANES - 1) as u8,
+            lane: lane.min(MAX_CHANNELS - 1) as u8,
             pitch: pitch.min(23),
         });
     }
@@ -798,7 +798,7 @@ impl Audio {
 
     pub fn levels(&self) -> Levels {
         let Some(s) = &self.session else {
-            return Levels::default();
+            return ZERO_LEVELS;
         };
         s.shared.telemetry.take_meters()
     }
@@ -876,9 +876,10 @@ mod tests {
     #[test]
     fn renderer_handles_48k_44k_96k_mono_and_stereo() {
         let mut song = Song::default();
-        song.lanes[0].sample =
+        song.channels[0].sample =
             Some(Sample::from_wav("tone.wav".into(), &oxyloops_engine::wav(&[0.5; 2048])).unwrap());
-        song.lanes[0].patterns[0].push(oxyloops_song::Note {
+        let ch_id = song.channels[0].id;
+        song.patterns[0].notes_mut(ch_id).push(oxyloops_song::Note {
             step: 0,
             pitch: 0,
             length: 1,
@@ -903,7 +904,8 @@ mod tests {
 #[ignore = "requires a configured audio output"]
 fn device_smoke_test() {
     let mut song = Song::default();
-    song.lanes[0].patterns[0].push(oxyloops_song::Note {
+    let ch_id = song.channels[0].id;
+    song.patterns[0].notes_mut(ch_id).push(oxyloops_song::Note {
         step: 0,
         pitch: 0,
         length: 1,

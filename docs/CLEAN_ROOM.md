@@ -70,3 +70,16 @@ and unit/interaction tests cover command encoding, mailbox reclamation,
 resampling, live edit tail continuity, typing-keyboard playing and modal
 controls.
 
+## Dynamic channel rack and variable patterns
+
+RFC 0006 part 1 replaces fixed eight-lane arrays and four per-lane pattern
+banks with dynamic `channels: Vec<Channel>`, unified variable-length
+`patterns: Vec<Pattern>`, `playlist_tracks` and `clips` in version 5 JSON.
+Both Step sequencer and Piano roll operate on any channel using the existing
+synthesizer, sampler and insert processors. Lossless v1–v4 migration splits
+only per-lane banks with differing clip schedules. No new dependencies or
+external implementations were added. Tests cover v1–v4 migration parity,
+dynamic channel reordering/deletion, multi-bar pattern resizing, splitting,
+clip tiling/muting, live block parity and synthetic UI rendering.
+
+

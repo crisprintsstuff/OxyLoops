@@ -1,16 +1,27 @@
-//! Device-independent song document and stereo renderer.
+//! Device-independent version 5 song document and stereo renderer.
 use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
-use std::{array, f32::consts::TAU};
+use std::{
+    collections::{BTreeMap, HashSet},
+    f32::consts::TAU,
+};
 
 pub mod effects;
 use effects::Chain;
 pub mod realtime;
 mod sample;
 pub use sample::Sample;
+
 pub const LANES: usize = 8;
 pub const BARS: usize = 32;
 pub const BANKS: usize = 4;
+pub const MAX_CHANNELS: usize = 32;
+pub const MAX_PATTERNS: usize = 64;
+pub const MAX_PATTERN_BARS: usize = 16;
+pub const MAX_PLAYLIST_TRACKS: usize = 32;
+pub const MAX_SONG_BARS: usize = 256;
+pub const MAX_CLIPS: usize = 1024;
+pub const MASTER_METER: usize = MAX_CHANNELS;
 pub const NAMES: [&str; LANES] = [
     "Kick",
     "Snare",
@@ -21,91 +32,220 @@ pub const NAMES: [&str; LANES] = [
     "Bass",
     "Keys",
 ];
+const BANK_LABELS: [&str; BANKS] = ["A", "B", "C", "D"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Generator {
+    Kick,
+    Snare,
+    ClosedHat,
+    OpenHat,
+    Clap,
+    LowTom,
+    Bass,
+    Keys,
+}
+
+impl Generator {
+    pub const ALL: [Self; 8] = [
+        Self::Kick,
+        Self::Snare,
+        Self::ClosedHat,
+        Self::OpenHat,
+        Self::Clap,
+        Self::LowTom,
+        Self::Bass,
+        Self::Keys,
+    ];
+
+    pub fn drum_voice(self) -> Option<usize> {
+        match self {
+            Self::Kick => Some(0),
+            Self::Snare => Some(1),
+            Self::ClosedHat => Some(2),
+            Self::OpenHat => Some(3),
+            Self::Clap => Some(4),
+            Self::LowTom => Some(5),
+            Self::Bass | Self::Keys => None,
+        }
+    }
+
+    pub fn is_pitched_default(self) -> bool {
+        matches!(self, Self::Bass | Self::Keys)
+    }
+
+    pub fn default_name(self) -> &'static str {
+        match self {
+            Self::Kick => "Kick",
+            Self::Snare => "Snare",
+            Self::ClosedHat => "Closed hat",
+            Self::OpenHat => "Open hat",
+            Self::Clap => "Clap",
+            Self::LowTom => "Low tom",
+            Self::Bass => "Bass",
+            Self::Keys => "Keys",
+        }
+    }
+
+    pub fn default_color(self) -> usize {
+        match self {
+            Self::Kick => 0,
+            Self::Snare => 1,
+            Self::ClosedHat => 2,
+            Self::OpenHat => 3,
+            Self::Clap => 4,
+            Self::LowTom => 5,
+            Self::Bass => 6,
+            Self::Keys => 7,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Note {
-    pub step: u8,
+    pub step: u16,
     pub pitch: u8,
-    pub length: u8,
+    pub length: u16,
     pub velocity: u8,
 }
+
 impl Note {
-    pub fn covers(self, step: u8, pitch: u8) -> bool {
-        self.pitch == pitch && (self.step..self.step + self.length).contains(&step)
+    pub fn covers(self, step: u16, pitch: u8) -> bool {
+        self.pitch == pitch && (self.step..self.step.saturating_add(self.length)).contains(&step)
     }
 }
 
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Envelope {
-    pub start: u8,
-    pub ends: [u8; BARS],
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct VolumeCurve {
+    #[serde(default)]
+    pub points: Vec<u8>,
 }
-impl Default for Envelope {
-    fn default() -> Self {
-        Self {
-            start: 100,
-            ends: [100; BARS],
-        }
-    }
-}
-impl Envelope {
+
+impl VolumeCurve {
     pub fn point(&self, boundary: usize) -> u8 {
-        if boundary == 0 {
-            self.start
-        } else {
-            self.ends[boundary - 1]
-        }
+        self.points.get(boundary).copied().unwrap_or(100)
     }
+
     pub fn set(&mut self, boundary: usize, value: u8) {
-        if boundary == 0 {
-            self.start = value
-        } else {
-            self.ends[boundary - 1] = value
+        if self.points.len() <= boundary {
+            self.points.resize(boundary + 1, 100);
         }
+        self.points[boundary] = value;
     }
-    fn gain(&self, frame: usize, bar: usize) -> f32 {
+
+    pub fn is_neutral(&self) -> bool {
+        self.points.iter().all(|&v| v == 100)
+    }
+
+    pub fn reset(&mut self) {
+        self.points.clear();
+    }
+
+    pub(crate) fn gain(&self, frame: usize, bar: usize) -> f32 {
         let b = frame / bar;
         let a = f32::from(self.point(b));
-        let z = f32::from(self.ends[b]);
+        let z = f32::from(self.point(b + 1));
         (a + (z - a) * (frame % bar) as f32 / bar as f32) * 0.01
     }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Lane {
+pub struct Channel {
+    pub id: u32,
+    pub name: String,
+    pub color: usize,
+    pub generator: Generator,
     #[serde(default)]
     pub inserts: Chain,
     #[serde(default)]
     pub sample: Option<Sample>,
     #[serde(default)]
-    pub volume: Envelope,
+    pub volume: VolumeCurve,
     pub level: u8,
     pub pan: i8,
     pub mute: bool,
     pub solo: bool,
     pub tune: i8,
     pub decay: u8,
-    pub clips: [Option<usize>; BARS],
-    pub patterns: [Vec<Note>; BANKS],
 }
-impl Default for Lane {
-    fn default() -> Self {
-        let mut clips = [None; BARS];
-        clips[0] = Some(0);
+
+impl Channel {
+    pub fn new(id: u32, generator: Generator) -> Self {
         Self {
+            id,
+            name: generator.default_name().to_string(),
+            color: generator.default_color(),
+            generator,
             inserts: Chain::default(),
             sample: None,
-            volume: Envelope::default(),
+            volume: VolumeCurve::default(),
             level: 80,
             pan: 0,
             mute: false,
             solo: false,
             tune: 0,
             decay: 50,
-            clips,
-            patterns: Default::default(),
         }
     }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Pattern {
+    pub id: u32,
+    pub name: String,
+    pub color: usize,
+    pub bars: usize,
+    #[serde(default)]
+    pub tracks: BTreeMap<u32, Vec<Note>>,
+}
+
+impl Pattern {
+    pub fn new(id: u32, name: String, color: usize, bars: usize) -> Self {
+        Self {
+            id,
+            name,
+            color: color % 8,
+            bars: bars.clamp(1, MAX_PATTERN_BARS),
+            tracks: BTreeMap::new(),
+        }
+    }
+
+    pub fn steps(&self) -> usize {
+        self.bars * STEPS
+    }
+
+    pub fn notes(&self, channel_id: u32) -> &[Note] {
+        self.tracks.get(&channel_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn notes_mut(&mut self, channel_id: u32) -> &mut Vec<Note> {
+        self.tracks.entry(channel_id).or_default()
+    }
+
+    pub fn prune_empty(&mut self) {
+        self.tracks.retain(|_, notes| !notes.is_empty());
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct PlaylistTrack {
+    pub name: String,
+    #[serde(default)]
+    pub mute: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: u32,
+    pub pattern_id: u32,
+    pub track: usize,
+    pub start_step: usize,
+    pub length_steps: usize,
+    #[serde(default)]
+    pub offset_steps: usize,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -118,21 +258,55 @@ pub struct Song {
     pub bpm: u16,
     pub swing: u8,
     pub bars: usize,
-    pub lanes: [Lane; LANES],
+    #[serde(default)]
+    pub loop_range: Option<(usize, usize)>,
+    pub channels: Vec<Channel>,
+    pub patterns: Vec<Pattern>,
+    pub playlist_tracks: Vec<PlaylistTrack>,
+    pub clips: Vec<Clip>,
+    pub next_id: u32,
 }
+
 fn unity() -> u8 {
     100
 }
+
 impl Default for Song {
     fn default() -> Self {
+        let channels = Generator::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| Channel::new((i + 1) as u32, g))
+            .collect();
+        let playlist_tracks = (0..LANES)
+            .map(|i| PlaylistTrack {
+                name: format!("Track {}", i + 1),
+                mute: false,
+            })
+            .collect();
+        let patterns = vec![Pattern::new(1, "Pattern 1".into(), 0, 1)];
+        let clips = vec![Clip {
+            id: 1,
+            pattern_id: 1,
+            track: 0,
+            start_step: 0,
+            length_steps: STEPS,
+            offset_steps: 0,
+            muted: false,
+        }];
         Self {
-            version: 4,
+            version: 5,
             master_inserts: Chain::default(),
             master: 100,
             bpm: 120,
             swing: 0,
             bars: 1,
-            lanes: array::from_fn(|_| Lane::default()),
+            loop_range: None,
+            channels,
+            patterns,
+            playlist_tracks,
+            clips,
+            next_id: 100,
         }
     }
 }
@@ -153,7 +327,57 @@ struct BrowserTrack {
     steps: [u8; STEPS],
 }
 
+#[derive(Deserialize)]
+struct LegacyEnvelope {
+    start: u8,
+    ends: [u8; BARS],
+}
+#[derive(Deserialize)]
+struct LegacyNote {
+    step: u8,
+    pitch: u8,
+    length: u8,
+    velocity: u8,
+}
+#[derive(Deserialize)]
+struct LegacyLane {
+    #[serde(default)]
+    inserts: Chain,
+    #[serde(default)]
+    sample: Option<Sample>,
+    #[serde(default)]
+    volume: Option<LegacyEnvelope>,
+    level: u8,
+    pan: i8,
+    mute: bool,
+    solo: bool,
+    tune: i8,
+    decay: u8,
+    clips: [Option<usize>; BARS],
+    patterns: [Vec<LegacyNote>; BANKS],
+}
+#[derive(Deserialize)]
+struct LegacySongV4 {
+    version: u8,
+    #[serde(default)]
+    master_inserts: Chain,
+    #[serde(default = "unity")]
+    master: u8,
+    bpm: u16,
+    swing: u8,
+    bars: usize,
+    lanes: [LegacyLane; LANES],
+}
+
+pub(crate) fn step_frame(bar_frames: usize, swing: u8, abs_step: usize) -> usize {
+    (abs_step / STEPS) * bar_frames + onset(bar_frames, abs_step % STEPS, swing)
+}
+
 impl Song {
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
     pub fn load(bytes: &[u8]) -> Result<Self, String> {
         let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let song: Self = match value["version"].as_u64() {
@@ -164,19 +388,18 @@ impl Song {
                     swing: old.swing,
                     ..Self::default()
                 };
-                for (lane, t) in song.lanes.iter_mut().zip(old.tracks) {
-                    *lane = Lane {
-                        level: t.level,
-                        mute: t.mute,
-                        solo: t.solo,
-                        tune: t.tune,
-                        decay: t.decay,
-                        ..Lane::default()
-                    };
+                for (i, t) in old.tracks.into_iter().enumerate() {
+                    let ch = &mut song.channels[i];
+                    ch.level = t.level;
+                    ch.mute = t.mute;
+                    ch.solo = t.solo;
+                    ch.tune = t.tune;
+                    ch.decay = t.decay;
+                    let ch_id = ch.id;
                     for (step, velocity) in t.steps.into_iter().enumerate() {
                         if velocity > 0 {
-                            lane.patterns[0].push(Note {
-                                step: step as u8,
+                            song.patterns[0].notes_mut(ch_id).push(Note {
+                                step: step as u16,
                                 pitch: 0,
                                 length: 1,
                                 velocity,
@@ -187,16 +410,10 @@ impl Song {
                 song
             }
             Some(2..=4) => {
-                let mut parsed: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                if parsed.version < 4 {
-                    parsed.master_inserts = Chain::default();
-                    for lane in &mut parsed.lanes {
-                        lane.inserts = Chain::default();
-                    }
-                }
-                parsed.version = 4;
-                parsed
+                let old: LegacySongV4 = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                migrate_v4(old)?
             }
+            Some(5) => serde_json::from_value(value).map_err(|e| e.to_string())?,
             _ => return Err("Unsupported OxyLoops project version".into()),
         };
         song.validate()?;
@@ -205,98 +422,460 @@ impl Song {
 
     pub fn validate(&self) -> Result<(), String> {
         self.master_inserts.validate()?;
-        if self.master > 100
+        if self.version != 5
+            || self.master > 100
             || !(40..=240).contains(&self.bpm)
             || self.swing > 75
-            || !(1..=BARS).contains(&self.bars)
+            || !(1..=MAX_SONG_BARS).contains(&self.bars)
         {
             return Err("Invalid timing or song length".into());
         }
-        for (index, lane) in self.lanes.iter().enumerate() {
-            lane.inserts.validate()?;
-            if let Some(sample) = &lane.sample {
+        if let Some((start, end)) = self.loop_range
+            && (start >= end || end > self.bars)
+        {
+            return Err("Invalid loop range".into());
+        }
+        if self.channels.is_empty() || self.channels.len() > MAX_CHANNELS {
+            return Err("Channel count out of range".into());
+        }
+        let mut channel_ids = HashSet::with_capacity(self.channels.len());
+        for ch in &self.channels {
+            if !channel_ids.insert(ch.id) {
+                return Err("Duplicate channel ID".into());
+            }
+            if ch.name.trim().is_empty() || ch.name.len() > 128 || ch.color >= 8 {
+                return Err("Invalid channel metadata".into());
+            }
+            ch.inserts.validate()?;
+            if let Some(sample) = &ch.sample {
                 sample.validate()?;
             }
-            if lane.volume.start > 100
-                || lane.volume.ends.iter().any(|v| *v > 100)
-                || lane.level > 100
-                || !(-100..=100).contains(&lane.pan)
-                || !(-12..=12).contains(&lane.tune)
-                || !(1..=100).contains(&lane.decay)
-                || lane.clips.iter().flatten().any(|&p| p >= BANKS)
+            if ch.volume.points.len() > MAX_SONG_BARS + 1
+                || ch.volume.points.iter().any(|&v| v > 100)
+                || ch.level > 100
+                || !(-100..=100).contains(&ch.pan)
+                || !(-12..=12).contains(&ch.tune)
+                || !(1..=100).contains(&ch.decay)
             {
-                return Err(format!("Invalid settings on {}", NAMES[index]));
+                return Err(format!("Invalid settings on {}", ch.name));
             }
-            for phrase in &lane.patterns {
-                let mut occupied = [[false; STEPS]; 24];
-                for n in phrase {
+        }
+        if self.patterns.is_empty() || self.patterns.len() > MAX_PATTERNS {
+            return Err("Pattern count out of range".into());
+        }
+        let mut pattern_steps = BTreeMap::new();
+        for pat in &self.patterns {
+            if pattern_steps.contains_key(&pat.id) {
+                return Err("Duplicate pattern ID".into());
+            }
+            if pat.name.trim().is_empty()
+                || pat.name.len() > 128
+                || pat.color >= 8
+                || !(1..=MAX_PATTERN_BARS).contains(&pat.bars)
+            {
+                return Err("Invalid pattern metadata".into());
+            }
+            let max_steps = pat.steps();
+            pattern_steps.insert(pat.id, max_steps);
+            for (&ch_id, notes) in &pat.tracks {
+                if !channel_ids.contains(&ch_id) {
+                    return Err("Pattern references unknown channel".into());
+                }
+                let mut occupied = vec![[false; 24]; max_steps];
+                for n in notes {
+                    let end = usize::from(n.step).checked_add(usize::from(n.length));
                     if n.length == 0
-                        || usize::from(n.step) + usize::from(n.length) > STEPS
+                        || end.is_none_or(|e| e > max_steps)
                         || n.pitch >= 24
-                        || (index < VOICES && (n.pitch != 0 || n.length != 1))
                         || !(1..=100).contains(&n.velocity)
                     {
                         return Err("Invalid note".into());
                     }
-                    for step in n.step..n.step + n.length {
-                        if std::mem::replace(&mut occupied[n.pitch as usize][step as usize], true) {
+                    for row in &mut occupied[usize::from(n.step)..usize::from(n.step + n.length)] {
+                        if std::mem::replace(&mut row[n.pitch as usize], true) {
                             return Err("Overlapping notes on one key".into());
                         }
                     }
                 }
             }
         }
+        if self.playlist_tracks.is_empty() || self.playlist_tracks.len() > MAX_PLAYLIST_TRACKS {
+            return Err("Playlist track count out of range".into());
+        }
+        if self.playlist_tracks.iter().any(|t| t.name.len() > 128) {
+            return Err("Invalid playlist track name".into());
+        }
+        if self.clips.len() > MAX_CLIPS {
+            return Err("Too many playlist clips".into());
+        }
+        let max_song_steps = MAX_SONG_BARS * STEPS;
+        let mut clip_ids = HashSet::with_capacity(self.clips.len());
+        for clip in &self.clips {
+            if !clip_ids.insert(clip.id) {
+                return Err("Duplicate clip ID".into());
+            }
+            let Some(&pat_steps) = pattern_steps.get(&clip.pattern_id) else {
+                return Err("Clip references unknown pattern".into());
+            };
+            let end = clip.start_step.checked_add(clip.length_steps);
+            if clip.track >= self.playlist_tracks.len()
+                || clip.length_steps == 0
+                || end.is_none_or(|e| e > max_song_steps)
+                || clip.offset_steps >= pat_steps
+            {
+                return Err("Invalid playlist clip".into());
+            }
+        }
         Ok(())
     }
+
     pub fn save(&self) -> Vec<u8> {
-        serde_json::to_vec_pretty(self).expect("integer song fields serialize")
+        serde_json::to_vec_pretty(self).expect("validated song fields serialize")
+    }
+
+    pub fn alloc_id(&mut self) -> u32 {
+        let max_used = self
+            .channels
+            .iter()
+            .map(|c| c.id)
+            .chain(self.patterns.iter().map(|p| p.id))
+            .chain(self.clips.iter().map(|c| c.id))
+            .max()
+            .unwrap_or(0);
+        let id = self.next_id.max(max_used.saturating_add(1)).max(1);
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    pub fn channel_index(&self, id: u32) -> Option<usize> {
+        self.channels.iter().position(|c| c.id == id)
+    }
+
+    pub fn pattern_index(&self, id: u32) -> Option<usize> {
+        self.patterns.iter().position(|p| p.id == id)
+    }
+
+    pub fn pattern_by_id(&self, id: u32) -> Option<&Pattern> {
+        self.patterns.iter().find(|p| p.id == id)
+    }
+
+    pub fn add_channel(&mut self, generator: Generator) -> Option<usize> {
+        if self.channels.len() >= MAX_CHANNELS {
+            return None;
+        }
+        let id = self.alloc_id();
+        let mut ch = Channel::new(id, generator);
+        let same = self
+            .channels
+            .iter()
+            .filter(|c| c.generator == generator)
+            .count();
+        if same > 0 {
+            ch.name = format!("{} {}", generator.default_name(), same + 1);
+        }
+        let idx = self.channels.len();
+        self.channels.push(ch);
+        Some(idx)
+    }
+
+    pub fn add_sample_channel(&mut self, sample: Sample) -> Option<usize> {
+        if self.channels.len() >= MAX_CHANNELS {
+            return None;
+        }
+        let id = self.alloc_id();
+        let stem = sample
+            .name
+            .rsplit_once('.')
+            .map_or(sample.name.as_str(), |(s, _)| s)
+            .trim();
+        let name: String = if stem.is_empty() {
+            format!("Sample {id}")
+        } else {
+            stem.chars().take(28).collect()
+        };
+        let color = self.channels.len() % 8;
+        let idx = self.channels.len();
+        let mut ch = Channel::new(id, Generator::Kick);
+        ch.name = name;
+        ch.color = color;
+        ch.sample = Some(sample);
+        self.channels.push(ch);
+        Some(idx)
+    }
+
+    pub fn clone_channel(&mut self, index: usize) -> Option<usize> {
+        if index >= self.channels.len() || self.channels.len() >= MAX_CHANNELS {
+            return None;
+        }
+        let src_id = self.channels[index].id;
+        let id = self.alloc_id();
+        let mut copy = self.channels[index].clone();
+        copy.id = id;
+        copy.name = format!("{} copy", copy.name).chars().take(128).collect();
+        let dest = index + 1;
+        self.channels.insert(dest, copy);
+        for pat in &mut self.patterns {
+            if let Some(notes) = pat.tracks.get(&src_id).cloned() {
+                pat.tracks.insert(id, notes);
+            }
+        }
+        Some(dest)
+    }
+
+    pub fn remove_channel(&mut self, index: usize) -> bool {
+        if self.channels.len() <= 1 || index >= self.channels.len() {
+            return false;
+        }
+        let id = self.channels.remove(index).id;
+        for pat in &mut self.patterns {
+            pat.tracks.remove(&id);
+        }
+        true
+    }
+
+    pub fn move_channel(&mut self, from: usize, to: usize) {
+        if from < self.channels.len() && to < self.channels.len() && from != to {
+            let ch = self.channels.remove(from);
+            self.channels.insert(to, ch);
+        }
+    }
+
+    pub fn add_pattern(&mut self, bars: usize) -> Option<usize> {
+        if self.patterns.len() >= MAX_PATTERNS {
+            return None;
+        }
+        let id = self.alloc_id();
+        let idx = self.patterns.len();
+        let name = format!("Pattern {}", idx + 1);
+        self.patterns.push(Pattern::new(id, name, idx % 8, bars));
+        Some(idx)
+    }
+
+    pub fn clone_pattern(&mut self, index: usize) -> Option<usize> {
+        if index >= self.patterns.len() || self.patterns.len() >= MAX_PATTERNS {
+            return None;
+        }
+        let id = self.alloc_id();
+        let mut copy = self.patterns[index].clone();
+        copy.id = id;
+        copy.name = format!("{} copy", copy.name).chars().take(128).collect();
+        copy.color = (copy.color + 1) % 8;
+        let dest = index + 1;
+        self.patterns.insert(dest, copy);
+        Some(dest)
+    }
+
+    pub fn remove_pattern(&mut self, index: usize) -> bool {
+        if self.patterns.len() <= 1 || index >= self.patterns.len() {
+            return false;
+        }
+        let pat_id = self.patterns.remove(index).id;
+        self.clips.retain(|c| c.pattern_id != pat_id);
+        true
+    }
+
+    pub fn make_clip_unique(&mut self, clip_id: u32) -> Option<usize> {
+        let clip_idx = self.clips.iter().position(|c| c.id == clip_id)?;
+        let pat_id = self.clips[clip_idx].pattern_id;
+        let pat_idx = self.pattern_index(pat_id)?;
+        let new_idx = self.clone_pattern(pat_idx)?;
+        let new_pat_id = self.patterns[new_idx].id;
+        self.clips[clip_idx].pattern_id = new_pat_id;
+        Some(new_idx)
+    }
+
+    pub fn split_pattern_by_channel(&mut self, pattern_idx: usize) -> Vec<usize> {
+        let Some(src) = self.patterns.get(pattern_idx).cloned() else {
+            return Vec::new();
+        };
+        let active: Vec<(u32, String, usize, Vec<Note>)> = self
+            .channels
+            .iter()
+            .filter_map(|ch| {
+                let notes = src.tracks.get(&ch.id)?;
+                (!notes.is_empty()).then(|| (ch.id, ch.name.clone(), ch.color, notes.clone()))
+            })
+            .collect();
+        if active.len() <= 1 {
+            return Vec::new();
+        }
+        let mut created = Vec::new();
+        for (ch_id, ch_name, color, notes) in active {
+            if self.patterns.len() >= MAX_PATTERNS {
+                break;
+            }
+            let id = self.alloc_id();
+            let name: String = format!("{} - {ch_name}", src.name)
+                .chars()
+                .take(128)
+                .collect();
+            let mut pat = Pattern::new(id, name, color, src.bars);
+            pat.tracks.insert(ch_id, notes);
+            created.push(self.patterns.len());
+            self.patterns.push(pat);
+        }
+        created
+    }
+
+    pub fn resize_pattern_bars(&mut self, pattern_idx: usize, bars: usize) {
+        let Some(pat) = self.patterns.get_mut(pattern_idx) else {
+            return;
+        };
+        let bars = bars.clamp(1, MAX_PATTERN_BARS);
+        pat.bars = bars;
+        let max_steps = pat.steps() as u16;
+        for notes in pat.tracks.values_mut() {
+            notes.retain(|n| n.step < max_steps);
+            for n in notes.iter_mut() {
+                let room = max_steps - n.step;
+                n.length = n.length.min(room).max(1);
+            }
+        }
+        pat.prune_empty();
+        let pat_id = pat.id;
+        let new_steps = max_steps as usize;
+        for clip in &mut self.clips {
+            if clip.pattern_id == pat_id && clip.offset_steps >= new_steps {
+                clip.offset_steps %= new_steps;
+            }
+        }
+    }
+
+    pub fn add_playlist_track(&mut self) -> Option<usize> {
+        if self.playlist_tracks.len() >= MAX_PLAYLIST_TRACKS {
+            return None;
+        }
+        let idx = self.playlist_tracks.len();
+        self.playlist_tracks.push(PlaylistTrack {
+            name: format!("Track {}", idx + 1),
+            mute: false,
+        });
+        Some(idx)
+    }
+
+    pub fn remove_playlist_track(&mut self, track: usize) -> bool {
+        if self.playlist_tracks.len() <= 1 || track >= self.playlist_tracks.len() {
+            return false;
+        }
+        self.playlist_tracks.remove(track);
+        self.clips.retain(|c| c.track != track);
+        for clip in &mut self.clips {
+            if clip.track > track {
+                clip.track -= 1;
+            }
+        }
+        true
+    }
+
+    pub fn toggle_note(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        step: u16,
+        pitch: u8,
+        length: u16,
+        velocity: u8,
+    ) {
+        let Some(pat) = self.patterns.get_mut(pattern_idx) else {
+            return;
+        };
+        let max_steps = pat.steps() as u16;
+        if step >= max_steps || pitch >= 24 {
+            return;
+        }
+        let notes = pat.notes_mut(channel_id);
+        if let Some(i) = notes.iter().position(|n| n.covers(step, pitch)) {
+            notes.remove(i);
+            pat.prune_empty();
+            return;
+        }
+        let next = notes
+            .iter()
+            .filter(|n| n.pitch == pitch && n.step > step)
+            .map(|n| n.step)
+            .min()
+            .unwrap_or(max_steps);
+        let len = length.max(1).min(next - step);
+        notes.push(Note {
+            step,
+            pitch,
+            length: len,
+            velocity: velocity.clamp(1, 100),
+        });
     }
 
     pub fn audible(&self, index: usize) -> bool {
-        let l = &self.lanes[index];
-        !l.mute && l.level > 0 && (l.solo || !self.lanes.iter().any(|t| t.solo))
+        let Some(ch) = self.channels.get(index) else {
+            return false;
+        };
+        !ch.mute && ch.level > 0 && (ch.solo || !self.channels.iter().any(|c| c.solo))
     }
 
-    /// Stopped audition bypasses lane and mixer settings.
+    /// Stopped audition bypasses channel and mixer settings.
     pub fn preview(&self, index: usize, pitch: u8) -> Vec<[f32; 2]> {
-        let lane = &self.lanes[index];
-        if let Some(source) = &lane.sample {
-            return source.play(i32::from(lane.tune) + i32::from(pitch), usize::MAX);
+        let ch = &self.channels[index];
+        if let Some(source) = &ch.sample {
+            return source.play(i32::from(ch.tune) + i32::from(pitch), usize::MAX);
         }
-        let mono = if index < VOICES {
-            hit(index, lane.tune, lane.decay)
+        let mono = if let Some(voice) = ch.generator.drum_voice() {
+            let eff_tune = (i16::from(ch.tune) + i16::from(pitch)).clamp(-12, 12) as i8;
+            hit(voice, eff_tune, ch.decay)
         } else {
-            tone(index, pitch, lane, RATE / 3)
+            tone(ch.generator, pitch, ch, RATE / 3)
         };
         mono.into_iter().map(|s| [s, s]).collect()
     }
 
-    fn phrase(
-        &self,
-        index: usize,
-        notes: &[Note],
-        bar: usize,
-        drum: Option<&[[f32; 2]]>,
-    ) -> Vec<[f32; 2]> {
-        let lane = &self.lanes[index];
-
-        let mut samples = Vec::new();
-        for note in notes {
-            let start = onset(bar, note.step as usize, self.swing);
-            let end = onset(bar, (note.step + note.length) as usize, self.swing);
-            let pitched;
-            let sound = if let Some(d) = drum {
-                d
+    fn note_sound(&self, ch: &Channel, note: Note, dur_frames: usize) -> Vec<[f32; 2]> {
+        let is_drum = ch.generator.drum_voice().is_some();
+        if let Some(source) = &ch.sample {
+            let limit = if is_drum && note.length == 1 {
+                usize::MAX
             } else {
-                pitched = if let Some(source) = &lane.sample {
-                    source.play(i32::from(lane.tune) + i32::from(note.pitch), end - start)
-                } else {
-                    tone(index, note.pitch, lane, end - start)
-                        .into_iter()
-                        .map(|s| [s, s])
-                        .collect()
-                };
-                &pitched
+                dur_frames.max(1)
+            };
+            source.play(i32::from(ch.tune) + i32::from(note.pitch), limit)
+        } else if let Some(voice) = ch.generator.drum_voice() {
+            let eff_tune = (i16::from(ch.tune) + i16::from(note.pitch)).clamp(-12, 12) as i8;
+            hit(voice, eff_tune, ch.decay)
+                .into_iter()
+                .map(|s| [s, s])
+                .collect()
+        } else {
+            tone(ch.generator, note.pitch, ch, dur_frames.max(1))
+                .into_iter()
+                .map(|s| [s, s])
+                .collect()
+        }
+    }
+
+    fn pattern_phrase(
+        &self,
+        ch: &Channel,
+        notes: &[Note],
+        bar_frames: usize,
+        drum_zero: &mut Option<Vec<[f32; 2]>>,
+    ) -> Vec<[f32; 2]> {
+        let mut samples = Vec::new();
+        let is_drum_synth = ch.sample.is_none() && ch.generator.drum_voice().is_some();
+        let is_drum_sample = ch.sample.is_some() && ch.generator.drum_voice().is_some();
+        for &note in notes {
+            let start = step_frame(bar_frames, self.swing, note.step as usize);
+            let end = step_frame(
+                bar_frames,
+                self.swing,
+                usize::from(note.step) + usize::from(note.length),
+            );
+            let owned;
+            let sound = if (is_drum_synth && note.pitch == 0)
+                || (is_drum_sample && note.pitch == 0 && note.length == 1)
+            {
+                drum_zero
+                    .get_or_insert_with(|| self.note_sound(ch, note, end.saturating_sub(start)))
+                    .as_slice()
+            } else {
+                owned = self.note_sound(ch, note, end.saturating_sub(start));
+                &owned
             };
             samples.resize(samples.len().max(start + sound.len()), [0.; 2]);
             let gain = f32::from(note.velocity) / 100.;
@@ -308,85 +887,158 @@ impl Song {
         samples
     }
 
-    pub fn render(&self, bank: Option<usize>) -> Vec<f32> {
-        self.mix(bank).samples
+    pub fn render(&self, pattern_idx: Option<usize>) -> Vec<f32> {
+        self.mix(pattern_idx).samples
     }
 
     /// Meter windows use the same sample positions as the rendered transport.
-    pub fn mix(&self, bank: Option<usize>) -> Mix {
-        let count = if bank.is_some() { 1 } else { self.bars };
+    pub fn mix(&self, pattern_idx: Option<usize>) -> Mix {
+        let count_bars = if let Some(idx) = pattern_idx {
+            self.patterns.get(idx).map_or(1, |p| p.bars)
+        } else {
+            self.bars
+        };
+        let song_steps = count_bars * STEPS;
         let bar = frames(self.bpm);
-        let len = bar * count;
+        let len = bar * count_bars;
         let mut mix = vec![0f32; len * 2];
-        let mut meters = vec![[[0f32; 2]; LANES + 1]; len.div_ceil(WINDOW)];
-        let mut buffer = vec![[0f32; 2]; bar];
-        for (index, lane) in self.lanes.iter().enumerate() {
+        let mut meters = vec![[[0f32; 2]; MAX_CHANNELS + 1]; len.div_ceil(WINDOW)];
+        let mut scratch = vec![[0f32; 2]; bar];
+
+        let virtual_clip;
+        let active_clips: Vec<Clip> = if let Some(idx) = pattern_idx {
+            if let Some(pat) = self.patterns.get(idx) {
+                virtual_clip = vec![Clip {
+                    id: 0,
+                    pattern_id: pat.id,
+                    track: 0,
+                    start_step: 0,
+                    length_steps: pat.steps(),
+                    offset_steps: 0,
+                    muted: false,
+                }];
+                virtual_clip
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.clips
+                .iter()
+                .filter(|c| {
+                    !c.muted
+                        && c.track < self.playlist_tracks.len()
+                        && !self.playlist_tracks[c.track].mute
+                        && c.start_step < song_steps
+                })
+                .cloned()
+                .collect()
+        };
+
+        for (index, ch) in self.channels.iter().enumerate() {
             if !self.audible(index) {
                 continue;
             }
-            let automate = bank.is_none() && lane.volume != Envelope::default();
-            let pan = f32::from(lane.pan) / 100.;
+            let automate = pattern_idx.is_none() && !ch.volume.is_neutral();
+            let pan = f32::from(ch.pan) / 100.;
             let gains =
-                [1. - pan.max(0.), 1. + pan.min(0.)].map(|g| g * f32::from(lane.level) / 100.);
-            let mut cache: [Option<Vec<[f32; 2]>>; BANKS] = Default::default();
-            let mut drum = None;
-            let mut spans = vec![Vec::new(); count];
-            for b in 0..count {
-                let Some(id) = bank.or(lane.clips[b]) else {
+                [1. - pan.max(0.), 1. + pan.min(0.)].map(|g| g * f32::from(ch.level) / 100.);
+
+            let mut drum_zero = None;
+            let mut phrase_cache: BTreeMap<u32, Vec<[f32; 2]>> = BTreeMap::new();
+            let mut spans: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count_bars];
+            let mut extra_notes: Vec<(usize, Note, usize)> = Vec::new();
+            let mut has_audio = false;
+
+            for clip in &active_clips {
+                let Some(pat) = self.pattern_by_id(clip.pattern_id) else {
                     continue;
                 };
-                let notes = &lane.patterns[id];
+                let notes = pat.notes(ch.id);
                 if notes.is_empty() {
                     continue;
                 }
-                let phrase = cache[id].get_or_insert_with(|| {
-                    let one_shot = if index < VOICES {
-                        Some(
-                            drum.get_or_insert_with(|| self.preview(index, 0))
-                                .as_slice(),
-                        )
-                    } else {
-                        None
-                    };
-                    self.phrase(index, notes, bar, one_shot)
-                });
-                // Index phrase slices by destination bar, including tails that wrap.
-                for part in 0..phrase.len().div_ceil(bar) {
-                    spans[(b + part) % count].push((id, part * bar));
+                let pat_steps = pat.steps();
+                let clip_end = (clip.start_step + clip.length_steps).min(song_steps);
+                let aligned_full = clip.start_step.is_multiple_of(STEPS)
+                    && clip.offset_steps == 0
+                    && (clip_end - clip.start_step).is_multiple_of(pat_steps);
+                if aligned_full {
+                    let phrase = phrase_cache
+                        .entry(pat.id)
+                        .or_insert_with(|| self.pattern_phrase(ch, notes, bar, &mut drum_zero));
+                    let start_bar = clip.start_step / STEPS;
+                    let repeats = (clip_end - clip.start_step) / pat_steps;
+                    for r in 0..repeats {
+                        let base_bar = start_bar + r * pat.bars;
+                        for part in 0..phrase.len().div_ceil(bar) {
+                            spans[(base_bar + part) % count_bars].push((pat.id, part * bar));
+                        }
+                    }
+                    has_audio = true;
+                } else {
+                    for abs_step in clip.start_step..clip_end {
+                        let pat_step =
+                            (clip.offset_steps + (abs_step - clip.start_step)) % pat_steps;
+                        for &note in notes {
+                            if usize::from(note.step) == pat_step {
+                                let eff_len = usize::from(note.length).min(clip_end - abs_step);
+                                extra_notes.push((abs_step, note, eff_len));
+                                has_audio = true;
+                            }
+                        }
+                    }
                 }
             }
-            if spans.iter().all(Vec::is_empty) {
+
+            if !has_audio {
                 continue;
             }
-            let sum_bar = |dst: &mut [[f32; 2]], parts: &[(usize, usize)]| {
+
+            let sum_bar = |dst: &mut [[f32; 2]], parts: &[(u32, usize)]| {
                 dst.fill([0.; 2]);
-                for &(id, offset) in parts {
-                    let tail = &cache[id].as_ref().unwrap()[offset..];
+                for &(pat_id, offset) in parts {
+                    let tail = &phrase_cache[&pat_id][offset..];
                     for (frame, s) in dst.iter_mut().zip(tail) {
                         frame[0] += s[0];
                         frame[1] += s[1];
                     }
                 }
             };
-            // Time-based inserts need the preceding loop, including quiet bars.
-            // Dry lanes still use only a single scratch bar.
-            let processed = lane.inserts.active().then(|| {
+
+            let needs_full_buf = ch.inserts.active() || !extra_notes.is_empty();
+            let full_track = needs_full_buf.then(|| {
                 let mut track = vec![[0.; 2]; len];
                 for (dst, parts) in track.chunks_exact_mut(bar).zip(&spans) {
-                    sum_bar(dst, parts)
+                    if !parts.is_empty() {
+                        sum_bar(dst, parts);
+                    }
                 }
-                lane.inserts.process(&mut track, self.bpm);
+                for (abs_step, note, eff_len) in extra_notes {
+                    let start = step_frame(bar, self.swing, abs_step);
+                    let end = step_frame(bar, self.swing, abs_step + eff_len);
+                    let sound = self.note_sound(ch, note, end.saturating_sub(start));
+                    let gain = f32::from(note.velocity) / 100.;
+                    for (i, s) in sound.iter().enumerate() {
+                        let pos = (start + i) % len;
+                        track[pos][0] += gain * s[0];
+                        track[pos][1] += gain * s[1];
+                    }
+                }
+                if ch.inserts.active() {
+                    ch.inserts.process(&mut track, self.bpm);
+                }
                 track
             });
+
             for (b, parts) in spans.iter().enumerate() {
-                let source = if let Some(track) = &processed {
+                let source = if let Some(track) = &full_track {
                     &track[b * bar..(b + 1) * bar]
                 } else {
                     if parts.is_empty() {
                         continue;
                     }
-                    sum_bar(&mut buffer, parts);
-                    &buffer[..]
+                    sum_bar(&mut scratch, parts);
+                    &scratch[..]
                 };
                 let start = b * bar;
                 let output = &mut mix[2 * start..2 * (start + bar)];
@@ -403,14 +1055,14 @@ impl Song {
                         .enumerate()
                     {
                         let level = if automate {
-                            lane.volume.gain(pos + j, bar)
+                            ch.volume.gain(pos + j, bar)
                         } else {
                             1.
                         };
-                        for ch in 0..2 {
-                            let x = s[ch] * level * gains[ch];
-                            peak[ch] = peak[ch].max(x.abs());
-                            dst[ch] += x;
+                        for c in 0..2 {
+                            let x = s[c] * level * gains[c];
+                            peak[c] = peak[c].max(x.abs());
+                            dst[c] += x;
                         }
                     }
                     meters[window][index] = peak;
@@ -418,12 +1070,13 @@ impl Song {
                 }
             }
         }
+
         self.master_inserts
             .process(mix.as_chunks_mut::<2>().0, self.bpm);
         let master = f32::from(self.master) * 0.01;
         for (chunk, peaks) in mix.chunks_mut(2 * WINDOW).zip(&mut meters) {
             for frame in chunk.chunks_exact_mut(2) {
-                for (peak, x) in peaks[LANES].iter_mut().zip(frame) {
+                for (peak, x) in peaks[MASTER_METER].iter_mut().zip(frame) {
                     *x = master * *x / (1. + x.abs());
                     *peak = peak.max(x.abs());
                 }
@@ -435,18 +1088,185 @@ impl Song {
         }
     }
 }
+
+fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
+    if !(1..=BARS).contains(&old.bars) {
+        return Err("Invalid timing or song length".into());
+    }
+    let mut channels = Vec::with_capacity(LANES);
+    for (i, lane) in old.lanes.iter().enumerate() {
+        if lane.clips.iter().flatten().any(|&p| p >= BANKS) {
+            return Err(format!("Invalid settings on {}", NAMES[i]));
+        }
+        let mut volume = VolumeCurve::default();
+        if let Some(env) = &lane.volume {
+            volume.set(0, env.start);
+            for (b, &v) in env.ends.iter().enumerate() {
+                volume.set(b + 1, v);
+            }
+        }
+        let mut ch = Channel::new((i + 1) as u32, Generator::ALL[i]);
+        ch.inserts = if old.version < 4 {
+            Chain::default()
+        } else {
+            lane.inserts.clone()
+        };
+        ch.sample = lane.sample.clone();
+        ch.volume = volume;
+        ch.level = lane.level;
+        ch.pan = lane.pan;
+        ch.mute = lane.mute;
+        ch.solo = lane.solo;
+        ch.tune = lane.tune;
+        ch.decay = lane.decay;
+        channels.push(ch);
+    }
+
+    let playlist_tracks = (0..LANES)
+        .map(|i| PlaylistTrack {
+            name: format!("Track {}", i + 1),
+            mute: false,
+        })
+        .collect();
+    let mut patterns = Vec::new();
+    let mut clips = Vec::new();
+    let mut next_id = 100u32;
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    for (bank, &bank_label) in BANK_LABELS.iter().enumerate() {
+        let note_lanes: Vec<(usize, [bool; BARS])> = old
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| !lane.patterns[bank].is_empty())
+            .map(|(i, lane)| {
+                let mut mask = [false; BARS];
+                for (bar, slot) in lane.clips.iter().enumerate() {
+                    mask[bar] = *slot == Some(bank);
+                }
+                (i, mask)
+            })
+            .collect();
+        if note_lanes.is_empty() {
+            continue;
+        }
+        let first_mask = note_lanes[0].1;
+        let same_schedule = note_lanes.iter().all(|(_, m)| *m == first_mask);
+        if same_schedule {
+            let pat_id = alloc();
+            let mut pat = Pattern::new(pat_id, format!("Pattern {bank_label}"), bank, 1);
+            for (i, _) in &note_lanes {
+                let ch_id = channels[*i].id;
+                let notes = old.lanes[*i].patterns[bank]
+                    .iter()
+                    .map(|n| Note {
+                        step: u16::from(n.step),
+                        pitch: n.pitch,
+                        length: u16::from(n.length),
+                        velocity: n.velocity,
+                    })
+                    .collect();
+                pat.tracks.insert(ch_id, notes);
+            }
+            patterns.push(pat);
+            for (bar, &present) in first_mask.iter().enumerate() {
+                if present {
+                    clips.push(Clip {
+                        id: alloc(),
+                        pattern_id: pat_id,
+                        track: bank,
+                        start_step: bar * STEPS,
+                        length_steps: STEPS,
+                        offset_steps: 0,
+                        muted: false,
+                    });
+                }
+            }
+        } else {
+            for (i, mask) in note_lanes {
+                let pat_id = alloc();
+                let mut pat =
+                    Pattern::new(pat_id, format!("{} {}", NAMES[i], BANK_LABELS[bank]), i, 1);
+                let ch_id = channels[i].id;
+                let notes = old.lanes[i].patterns[bank]
+                    .iter()
+                    .map(|n| Note {
+                        step: u16::from(n.step),
+                        pitch: n.pitch,
+                        length: u16::from(n.length),
+                        velocity: n.velocity,
+                    })
+                    .collect();
+                pat.tracks.insert(ch_id, notes);
+                patterns.push(pat);
+                for (bar, &present) in mask.iter().enumerate() {
+                    if present {
+                        clips.push(Clip {
+                            id: alloc(),
+                            pattern_id: pat_id,
+                            track: i,
+                            start_step: bar * STEPS,
+                            length_steps: STEPS,
+                            offset_steps: 0,
+                            muted: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if patterns.is_empty() {
+        let pat_id = alloc();
+        patterns.push(Pattern::new(pat_id, "Pattern 1".into(), 0, 1));
+        clips.push(Clip {
+            id: alloc(),
+            pattern_id: pat_id,
+            track: 0,
+            start_step: 0,
+            length_steps: STEPS,
+            offset_steps: 0,
+            muted: false,
+        });
+    }
+
+    Ok(Song {
+        version: 5,
+        master_inserts: if old.version < 4 {
+            Chain::default()
+        } else {
+            old.master_inserts
+        },
+        master: old.master,
+        bpm: old.bpm,
+        swing: old.swing,
+        bars: old.bars,
+        loop_range: None,
+        channels,
+        patterns,
+        playlist_tracks,
+        clips,
+        next_id,
+    })
+}
+
 pub const WINDOW: usize = 1024;
-pub type Levels = [[f32; 2]; LANES + 1];
+pub type Levels = [[f32; 2]; MAX_CHANNELS + 1];
+pub const ZERO_LEVELS: Levels = [[0.; 2]; MAX_CHANNELS + 1];
 pub struct Mix {
     pub samples: Vec<f32>,
     pub meters: Vec<Levels>,
 }
 
-pub(crate) fn tone_params(index: usize, pitch: u8, lane: &Lane) -> (f32, f32) {
-    let key = if index == VOICES { 36 } else { 60 };
-    let semitones = key + i32::from(pitch) + i32::from(lane.tune) - 69;
+pub(crate) fn tone_params(generator: Generator, pitch: u8, ch: &Channel) -> (f32, f32) {
+    let key = if generator == Generator::Bass { 36 } else { 60 };
+    let semitones = key + i32::from(pitch) + i32::from(ch.tune) - 69;
     let omega = TAU * 440. * 2f32.powf(semitones as f32 / 12.) / RATE as f32;
-    let decay = 0.15 + f32::from(lane.decay) * 0.025;
+    let decay = 0.15 + f32::from(ch.decay) * 0.025;
     (omega, decay)
 }
 
@@ -462,9 +1282,9 @@ pub(crate) fn tone_sample(is_bass: bool, i: usize, length: usize, omega: f32, de
     }
 }
 
-fn tone(index: usize, pitch: u8, lane: &Lane, length: usize) -> Vec<f32> {
-    let (omega, decay) = tone_params(index, pitch, lane);
-    let is_bass = index == VOICES;
+fn tone(generator: Generator, pitch: u8, ch: &Channel, length: usize) -> Vec<f32> {
+    let (omega, decay) = tone_params(generator, pitch, ch);
+    let is_bass = generator == Generator::Bass;
     (0..length)
         .map(|i| tone_sample(is_bass, i, length, omega, decay))
         .collect()
