@@ -610,6 +610,116 @@ mod inserts {
     }
 }
 
+#[test]
+fn song_loop_bars_and_clamp_loop_range() {
+    let mut song = Song {
+        bars: 8,
+        ..Default::default()
+    };
+    assert_eq!(song.song_loop_bars(), (0, 8));
+    song.set_loop_range(Some((2, 6)));
+    assert_eq!(song.loop_range, Some((2, 6)));
+    assert_eq!(song.song_loop_bars(), (2, 4));
+    song.validate().unwrap();
+
+    song.bars = 4;
+    song.clamp_loop_range();
+    assert_eq!(song.loop_range, Some((2, 4)));
+    assert_eq!(song.song_loop_bars(), (2, 2));
+    song.validate().unwrap();
+
+    song.bars = 2;
+    song.clamp_loop_range();
+    assert_eq!(song.loop_range, None);
+    assert_eq!(song.song_loop_bars(), (0, 2));
+    song.validate().unwrap();
+
+    song.set_loop_range(Some((5, 3)));
+    assert_eq!(song.loop_range, None);
+    song.set_loop_range(Some((1, 9)));
+    assert_eq!(song.loop_range, Some((1, 2)));
+    song.validate().unwrap();
+}
+
+#[test]
+fn clip_trim_left_resize_right_and_split_clip_by_channel() {
+    let mut song = Song {
+        bars: 4,
+        playlist_tracks: vec![PlaylistTrack {
+            name: "Track 1".into(),
+            mute: false,
+        }],
+        ..Default::default()
+    };
+    let kick = ch_id(&song, 0);
+    let snare = ch_id(&song, 1);
+    let bass = ch_id(&song, 6);
+    song.patterns[0].tracks.insert(kick, vec![note(0), note(8)]);
+    song.patterns[0]
+        .tracks
+        .insert(snare, vec![note(4), note(12)]);
+    song.patterns[0].tracks.insert(
+        bass,
+        vec![Note {
+            step: 2,
+            pitch: 5,
+            length: 4,
+            velocity: 80,
+        }],
+    );
+
+    let clip_id = song.clips[0].id;
+    song.clips[0].start_step = 4;
+    song.clips[0].length_steps = 16;
+    song.clips[0].offset_steps = 0;
+
+    // Trim left backward (wraps offset via rem_euclid) and forward.
+    song.trim_clip_left_from(clip_id, 4, 20, 0, 2);
+    assert_eq!(song.clips[0].start_step, 2);
+    assert_eq!(song.clips[0].length_steps, 18);
+    assert_eq!(song.clips[0].offset_steps, 14);
+    song.validate().unwrap();
+
+    song.trim_clip_left_from(clip_id, 4, 20, 0, 8);
+    assert_eq!(song.clips[0].start_step, 8);
+    assert_eq!(song.clips[0].length_steps, 12);
+    assert_eq!(song.clips[0].offset_steps, 4);
+    song.validate().unwrap();
+
+    // Never shrink below 1 step.
+    song.trim_clip_left_from(clip_id, 4, 20, 0, 25);
+    assert_eq!(song.clips[0].start_step, 19);
+    assert_eq!(song.clips[0].length_steps, 1);
+
+    // Restore to a multi-pattern tiled, offset clip spanning into bar 3.
+    song.trim_clip_left_from(clip_id, 4, 20, 0, 4);
+    song.resize_clip_right(clip_id, 40);
+    assert_eq!(song.clips[0].length_steps, 36);
+    assert_eq!(song.bars, 4);
+    song.resize_clip_right(clip_id, 80);
+    assert_eq!(song.clips[0].length_steps, 76);
+    assert_eq!(song.bars, 5);
+    song.resize_clip_right(clip_id, 40);
+    assert_eq!(song.clips[0].length_steps, 36);
+    song.clips[0].offset_steps = 4;
+    song.validate().unwrap();
+
+    let before = song.render(None);
+    let created = song.split_clip_by_channel(clip_id);
+    assert_eq!(created.len(), 3);
+    assert_eq!(song.playlist_tracks.len(), 3);
+    assert_eq!(song.clips.len(), 3);
+    song.validate().unwrap();
+    let after = song.render(None);
+    assert_eq!(before.len(), after.len());
+    let max_diff = before
+        .iter()
+        .zip(&after)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(max_diff < 1e-5, "max diff after split was {max_diff}");
+}
+
 mod live {
     use super::*;
     use crate::{

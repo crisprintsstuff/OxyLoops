@@ -767,6 +767,109 @@ impl Song {
         true
     }
 
+    pub fn song_loop_bars(&self) -> (usize, usize) {
+        if let Some((start, end)) = self.loop_range
+            && start < end
+            && end <= self.bars
+        {
+            (start, end - start)
+        } else {
+            (0, self.bars)
+        }
+    }
+
+    pub fn clamp_loop_range(&mut self) {
+        self.loop_range = self.loop_range.and_then(|(start, end)| {
+            let end = end.min(self.bars);
+            (start < end).then_some((start, end))
+        });
+    }
+
+    pub fn set_loop_range(&mut self, range: Option<(usize, usize)>) {
+        self.loop_range = range;
+        self.clamp_loop_range();
+    }
+
+    pub fn resize_clip_right(&mut self, clip_id: u32, new_end_step: usize) {
+        let Some(clip) = self.clips.iter_mut().find(|c| c.id == clip_id) else {
+            return;
+        };
+        let max_end = MAX_SONG_BARS * STEPS;
+        let min_end = clip.start_step.saturating_add(1).min(max_end);
+        let end = new_end_step.clamp(min_end, max_end);
+        clip.length_steps = end - clip.start_step;
+        self.bars = self.bars.max(end.div_ceil(STEPS).min(MAX_SONG_BARS));
+    }
+
+    pub fn trim_clip_left_from(
+        &mut self,
+        clip_id: u32,
+        orig_start: usize,
+        orig_end: usize,
+        orig_offset: usize,
+        new_start_step: usize,
+    ) {
+        let Some(clip_idx) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        let pat_id = self.clips[clip_idx].pattern_id;
+        let Some(pat_steps) = self.pattern_by_id(pat_id).map(Pattern::steps) else {
+            return;
+        };
+        let orig_end = orig_end.min(MAX_SONG_BARS * STEPS);
+        if orig_end == 0 || pat_steps == 0 {
+            return;
+        }
+        let start = new_start_step.clamp(0, orig_end.saturating_sub(1));
+        let delta = start as isize - orig_start as isize;
+        let clip = &mut self.clips[clip_idx];
+        clip.start_step = start;
+        clip.length_steps = orig_end - start;
+        clip.offset_steps = (orig_offset as isize + delta).rem_euclid(pat_steps as isize) as usize;
+    }
+
+    pub fn split_clip_by_channel(&mut self, clip_id: u32) -> Vec<usize> {
+        let Some(clip_idx) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return Vec::new();
+        };
+        let orig = self.clips[clip_idx].clone();
+        let Some(pat_idx) = self.pattern_index(orig.pattern_id) else {
+            return Vec::new();
+        };
+        let created = self.split_pattern_by_channel(pat_idx);
+        if created.is_empty() {
+            return Vec::new();
+        }
+        let target_tracks = (orig.track + created.len()).min(MAX_PLAYLIST_TRACKS);
+        while self.playlist_tracks.len() < target_tracks {
+            if self.add_playlist_track().is_none() {
+                break;
+            }
+        }
+        let first_pat_id = self.patterns[created[0]].id;
+        let first_pat_steps = self.patterns[created[0]].steps();
+        self.clips[clip_idx].pattern_id = first_pat_id;
+        self.clips[clip_idx].offset_steps = orig.offset_steps % first_pat_steps;
+        for (offset_i, &pat_i) in created.iter().enumerate().skip(1) {
+            if self.clips.len() >= MAX_CLIPS {
+                break;
+            }
+            let pat_id = self.patterns[pat_i].id;
+            let pat_steps = self.patterns[pat_i].steps();
+            let id = self.alloc_id();
+            self.clips.push(Clip {
+                id,
+                pattern_id: pat_id,
+                track: (orig.track + offset_i).min(self.playlist_tracks.len() - 1),
+                start_step: orig.start_step,
+                length_steps: orig.length_steps,
+                offset_steps: orig.offset_steps % pat_steps,
+                muted: orig.muted,
+            });
+        }
+        created
+    }
+
     pub fn toggle_note(
         &mut self,
         pattern_idx: usize,

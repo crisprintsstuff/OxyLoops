@@ -1,13 +1,15 @@
 use super::{EditorMode, Studio, View};
 mod browser;
 mod mixer;
+mod playlist;
 mod rack;
 mod sampler;
 mod settings;
 use crate::audio::Audio;
 use eframe::egui::{Color32 as C, *};
 use oxyloops_engine::STEPS;
-use oxyloops_song::{Clip, Generator, MAX_CHANNELS, MAX_PATTERN_BARS, MAX_PATTERNS, MAX_SONG_BARS};
+use oxyloops_song::{Generator, MAX_CHANNELS, MAX_PATTERN_BARS, MAX_PATTERNS, MAX_SONG_BARS};
+pub(crate) use playlist::ClipDrag;
 use std::time::Duration;
 
 const BG: C = C::from_rgb(16, 17, 22);
@@ -26,8 +28,6 @@ const COLORS: [C; 8] = [
     C::from_rgb(111, 227, 190),
     C::from_rgb(142, 174, 251),
 ];
-const LEFT: f32 = 176.;
-const PAGE: usize = 8;
 
 pub fn theme(ctx: &Context) {
     let mut s = (*ctx.style()).clone();
@@ -214,7 +214,9 @@ impl Studio {
                 ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
             if path.is_dir() {
-                self.view = View::Library;
+                if !self.browser_open {
+                    self.view = View::Library;
+                }
                 self.library.browse(path);
             } else {
                 self.import_wav(path)
@@ -228,6 +230,22 @@ impl Studio {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::Space) {
                     self.audio.toggle()
+                }
+                if i.consume_key(Modifiers::NONE, Key::F8) {
+                    if self.view == View::Library {
+                        self.view = View::Arrange;
+                        self.browser_open = true;
+                    } else {
+                        self.browser_open = !self.browser_open;
+                    }
+                }
+                if self.view == View::Arrange
+                    && let Some(clip_id) = self.selected_clip
+                    && (i.consume_key(Modifiers::NONE, Key::Delete)
+                        || i.consume_key(Modifiers::NONE, Key::Backspace))
+                {
+                    self.song.clips.retain(|c| c.id != clip_id);
+                    self.selected_clip = None;
                 }
                 if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
                     history = Some(true)
@@ -262,6 +280,25 @@ impl Studio {
                     }
                     if ui.button("Save as…").clicked() {
                         self.save(false)
+                    }
+                    ui.separator();
+                    let browser_active = self.browser_open && self.view != View::Library;
+                    let browser_btn = if browser_active {
+                        accent("Browser", LIME)
+                    } else {
+                        Button::new("Browser")
+                    };
+                    if ui
+                        .add(browser_btn)
+                        .on_hover_text("Toggle docked sample browser (F8)")
+                        .clicked()
+                    {
+                        if self.view == View::Library {
+                            self.view = View::Arrange;
+                            self.browser_open = true;
+                        } else {
+                            self.browser_open = !self.browser_open;
+                        }
                     }
                     ui.separator();
                     for (view, title) in [
@@ -333,7 +370,7 @@ impl Studio {
                 else{ui.colored_label(LIME,"Stereo");}
                 ui.separator();
                 let hint=match self.view{
-                    View::Arrange=>"Click clip to select   •   Shift-click to replace   •   Drag to move   •   Shift-drag to copy   •   Right-click to erase",
+                    View::Arrange=>"Click lane to add   •   Drag to move (Shift-drag copies)   •   Drag edges to trim/tile   •   Right-click clip   •   Drag ruler for loop   •   F8 Browser",
                     View::Sampler=>"Drop a WAV onto the selected channel. Saves include the complete source recording.",
                     View::Mixer=>"Select a channel header for inserts. Double-click a fader to reset it.",
                     View::Library=>"Preview plays the dry sample. Load replaces a channel or New channel appends one."
@@ -366,6 +403,14 @@ impl Studio {
                 });
             });
         });
+        if self.browser_open && self.view != View::Library {
+            SidePanel::left("sample_browser")
+                .resizable(true)
+                .default_width(288.)
+                .width_range(256. ..=400.)
+                .frame(Frame::new().fill(PANEL).inner_margin(10))
+                .show(ctx, |ui| self.browser_sidebar(ui));
+        }
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(14))
             .show(ctx, |ui| {
@@ -386,12 +431,12 @@ impl Studio {
                                 if ui.button("Stop").clicked() {
                                     self.audio.stop()
                                 }
-                                let active_bars = if self.pattern_mode {
-                                    self.song.patterns[self.pattern].bars as f32
+                                let p = if self.pattern_mode {
+                                    phase * self.song.patterns[self.pattern].bars as f32
                                 } else {
-                                    self.song.bars as f32
+                                    let (loop_start, loop_bars) = self.song.song_loop_bars();
+                                    loop_start as f32 + phase * loop_bars as f32
                                 };
-                                let p = phase * active_bars;
                                 ui.label(
                                     RichText::new(format!(
                                         " {:02} . {:02} ",
@@ -449,363 +494,6 @@ impl Studio {
         history
     }
 
-    fn timeline(&mut self, ui: &mut Ui, phase: f32) {
-        let active_pat_id = self.song.patterns[self.pattern].id;
-        let active_pat_name = self.song.patterns[self.pattern].name.clone();
-        let active_pat_color = COLORS[self.song.patterns[self.pattern].color % 8];
-        let active_pat_bars = self.song.patterns[self.pattern].bars;
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Arrangement").strong().size(18.));
-            ui.colored_label(DIM, "   •   ");
-            ui.colored_label(
-                active_pat_color,
-                format!("{active_pat_name} ({active_pat_bars}b)"),
-            );
-            ui.toggle_value(&mut self.automate, "Volume automation");
-            if ui
-                .add_enabled(
-                    self.song.playlist_tracks.len() < oxyloops_song::MAX_PLAYLIST_TRACKS,
-                    Button::new("+ Track"),
-                )
-                .clicked()
-            {
-                self.song.add_playlist_track();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(self.page + PAGE < MAX_SONG_BARS, Button::new("Next"))
-                    .clicked()
-                {
-                    self.page += PAGE;
-                }
-                ui.monospace(format!("{:02} – {:02}", self.page + 1, self.page + PAGE));
-                if ui.add_enabled(self.page > 0, Button::new("Prev")).clicked() {
-                    self.page -= PAGE;
-                }
-            });
-        });
-
-        let row_h = 31.;
-        let track_count = self.song.playlist_tracks.len();
-        let visible_rows = track_count.min(8);
-        let mut remove_track = None;
-        let mut move_clip: Option<(u32, usize, usize, bool)> = None;
-        let mut erase_clip: Option<u32> = None;
-        let mut select_pat: Option<u32> = None;
-        let mut replace_clip: Option<u32> = None;
-        let mut insert_clip: Option<(usize, usize)> = None;
-
-        ScrollArea::vertical()
-            .id_salt("playlist_rows")
-            .max_height(26. + row_h * visible_rows as f32 + 4.)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let (r, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), 24. + row_h * track_count as f32),
-                    Sense::hover(),
-                );
-                let w = (r.width() - LEFT) / PAGE as f32;
-                let area = |x: f32, y: f32, width: f32, height: f32| {
-                    Rect::from_min_size(r.min + vec2(x, y), vec2(width, height))
-                };
-                label(ui, area(0., 0., LEFT - 6., 22.), "PLAYLIST TRACK", DIM, 11.);
-                for col in 0..PAGE {
-                    let b = self.page + col;
-                    let rect = area(LEFT + w * col as f32, 0., w - 3., 22.);
-                    if tile(ui, rect, ("bar", b), PANEL).clicked()
-                        && b < self.song.bars
-                        && !self.pattern_mode
-                    {
-                        self.audio.seek(b as f32 / self.song.bars as f32);
-                    }
-                    label(
-                        ui,
-                        rect,
-                        format!("{:02}", b + 1),
-                        if b < self.song.bars { TEXT } else { DIM },
-                        13.,
-                    );
-                }
-
-                for t_idx in 0..track_count {
-                    let y = 24. + row_h * t_idx as f32;
-                    let t_muted = self.song.playlist_tracks[t_idx].mute;
-                    let t_name = self.song.playlist_tracks[t_idx].name.clone();
-                    let head = area(0., y, 108., row_h - 4.);
-                    ui.painter().rect_filled(head, 4., BG);
-                    ui.painter().text(
-                        head.left_center() + vec2(8., 0.),
-                        Align2::LEFT_CENTER,
-                        t_name,
-                        FontId::proportional(13.),
-                        if t_muted { DIM } else { TEXT },
-                    );
-                    let mute_r = area(113., y + 2., 24., row_h - 8.);
-                    if tile(
-                        ui,
-                        mute_r,
-                        ("tmute", t_idx),
-                        if t_muted { COLORS[1] } else { GRID },
-                    )
-                    .on_hover_text("Mute track")
-                    .clicked()
-                    {
-                        self.song.playlist_tracks[t_idx].mute = !t_muted;
-                    }
-                    label(ui, mute_r, "M", if t_muted { BG } else { DIM }, 12.);
-                    if track_count > 1 {
-                        let del_r = area(142., y + 2., 24., row_h - 8.);
-                        if tile(ui, del_r, ("tdel", t_idx), GRID)
-                            .on_hover_text("Remove track")
-                            .clicked()
-                        {
-                            remove_track = Some(t_idx);
-                        }
-                        label(ui, del_r, "×", DIM, 13.);
-                    }
-
-                    for col in 0..PAGE {
-                        let b = self.page + col;
-                        let cell = area(LEFT + w * col as f32, y, w - 3., row_h - 4.);
-                        let bar_start = b * STEPS;
-                        let bar_end = (b + 1) * STEPS;
-                        let clip = self
-                            .song
-                            .clips
-                            .iter()
-                            .find(|c| {
-                                c.track == t_idx
-                                    && c.start_step < bar_end
-                                    && c.start_step + c.length_steps > bar_start
-                            })
-                            .cloned();
-                        let base = if clip.is_some() || b < self.song.bars {
-                            GRID
-                        } else {
-                            C::from_rgb(34, 36, 45)
-                        };
-                        let resp = ui.interact(
-                            cell,
-                            ui.id().with(("pcell", t_idx, b)),
-                            Sense::click_and_drag(),
-                        );
-                        ui.painter().rect_filled(
-                            cell,
-                            4.,
-                            if resp.hovered() && clip.is_none() {
-                                base.lerp_to_gamma(C::WHITE, 0.1)
-                            } else {
-                                base
-                            },
-                        );
-
-                        if let Some(c) = clip {
-                            let pat = self.song.pattern_by_id(c.pattern_id);
-                            let pat_color = pat.map_or(DIM, |p| COLORS[p.color % 8]);
-                            let tint = if !c.muted && !t_muted && b < self.song.bars {
-                                pat_color
-                            } else {
-                                DIM
-                            };
-                            let fill = PANEL.lerp_to_gamma(tint, 0.28);
-                            ui.painter().rect_filled(
-                                cell,
-                                4.,
-                                if resp.hovered() {
-                                    fill.lerp_to_gamma(C::WHITE, 0.1)
-                                } else {
-                                    fill
-                                },
-                            );
-                            if c.start_step / STEPS == b {
-                                let title = pat.map_or("?", |p| p.name.as_str());
-                                let clipped = ui.painter().with_clip_rect(cell.shrink(2.));
-                                clipped.text(
-                                    cell.left_center() + vec2(6., 0.),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    FontId::proportional(11.),
-                                    tint,
-                                );
-                            }
-                            if resp.dragged()
-                                && let Some(pos) = resp.interact_pointer_pos()
-                            {
-                                let ghost = Rect::from_center_size(pos, cell.size());
-                                let painter = ui
-                                    .ctx()
-                                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("cmove")));
-                                painter.rect_filled(ghost, 4., tint);
-                                painter.text(
-                                    pos,
-                                    Align2::CENTER_CENTER,
-                                    pat.map_or("?", |p| p.name.as_str()),
-                                    FontId::proportional(11.),
-                                    BG,
-                                );
-                            }
-                            if resp.drag_stopped()
-                                && let Some(pos) = resp.interact_pointer_pos()
-                            {
-                                let dest_col = ((pos.x - r.left() - LEFT) / w).floor();
-                                let dest_track = ((pos.y - r.top() - 24.) / row_h).floor();
-                                if (0. ..PAGE as f32).contains(&dest_col)
-                                    && (0. ..track_count as f32).contains(&dest_track)
-                                {
-                                    let dest_bar = self.page + dest_col as usize;
-                                    let copy = ui.input(|i| i.modifiers.shift);
-                                    move_clip =
-                                        Some((c.id, dest_track as usize, dest_bar * STEPS, copy));
-                                }
-                            }
-                            if resp.secondary_clicked() {
-                                erase_clip = Some(c.id);
-                            } else if resp.clicked() {
-                                if ui.input(|i| i.modifiers.shift) {
-                                    replace_clip = Some(c.id);
-                                } else {
-                                    select_pat = Some(c.pattern_id);
-                                }
-                            }
-                        } else if resp.clicked() {
-                            insert_clip = Some((t_idx, b * STEPS));
-                        }
-                    }
-                }
-
-                let play = phase * self.song.bars as f32 - self.page as f32;
-                if !self.pattern_mode && (0. ..PAGE as f32).contains(&play) {
-                    ui.painter().vline(
-                        r.left() + LEFT + w * play,
-                        r.y_range(),
-                        Stroke::new(1.5, LIME),
-                    );
-                }
-            });
-
-        if let Some(t) = remove_track {
-            self.song.remove_playlist_track(t);
-        }
-        if let Some(id) = erase_clip {
-            self.song.clips.retain(|c| c.id != id);
-        }
-        if let Some(pat_id) = select_pat
-            && let Some(idx) = self.song.pattern_index(pat_id)
-        {
-            self.pattern = idx;
-        }
-        if let Some(id) = replace_clip
-            && let Some(clip) = self.song.clips.iter_mut().find(|c| c.id == id)
-        {
-            clip.pattern_id = active_pat_id;
-            clip.length_steps = active_pat_bars * STEPS;
-            clip.offset_steps = 0;
-            let end_bar = (clip.start_step + clip.length_steps).div_ceil(STEPS);
-            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
-        }
-        if let Some((track, start_step)) = insert_clip {
-            let id = self.song.alloc_id();
-            let length_steps = active_pat_bars * STEPS;
-            self.song.clips.push(Clip {
-                id,
-                pattern_id: active_pat_id,
-                track,
-                start_step,
-                length_steps,
-                offset_steps: 0,
-                muted: false,
-            });
-            let end_bar = (start_step + length_steps).div_ceil(STEPS);
-            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
-        }
-        if let Some((id, dest_track, dest_step, copy)) = move_clip
-            && let Some(src_idx) = self.song.clips.iter().position(|c| c.id == id)
-        {
-            let mut moved = self.song.clips[src_idx].clone();
-            moved.track = dest_track;
-            moved.start_step = dest_step;
-            let end_bar = (moved.start_step + moved.length_steps).div_ceil(STEPS);
-            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
-            if copy {
-                moved.id = self.song.alloc_id();
-                self.song.clips.push(moved);
-            } else {
-                self.song.clips[src_idx] = moved;
-            }
-        }
-
-        if self.automate {
-            let ch_idx = self.channel;
-            let ch = &mut self.song.channels[ch_idx];
-            let color = COLORS[ch.color % 8];
-            let (box_rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 84.), Sense::hover());
-            let w = (box_rect.width() - LEFT) / PAGE as f32;
-            let plot = box_rect
-                .with_min_x(box_rect.left() + LEFT)
-                .shrink2(vec2(0., 9.));
-            label(
-                ui,
-                box_rect
-                    .with_max_x(box_rect.left() + 165.)
-                    .with_max_y(box_rect.top() + 34.),
-                format!("{} / Vol", ch.name),
-                color,
-                13.,
-            );
-            if ui
-                .put(
-                    Rect::from_min_size(box_rect.min + vec2(32., 40.), vec2(102., 26.)),
-                    Button::new("Reset curve"),
-                )
-                .clicked()
-            {
-                ch.volume.reset();
-            }
-            ui.painter().rect_filled(plot, 3., BG);
-            let edit = ui.interact(
-                plot.expand(8.),
-                ui.id().with("envelope"),
-                Sense::click_and_drag(),
-            );
-            if (edit.clicked() || edit.dragged())
-                && let Some(pos) = edit.interact_pointer_pos()
-            {
-                let boundary =
-                    self.page + ((pos.x - plot.left()) / w).round().clamp(0., PAGE as f32) as usize;
-                let value = ((plot.bottom() - pos.y) / plot.height() * 100.)
-                    .round()
-                    .clamp(0., 100.) as u8;
-                ch.volume.set(boundary, value);
-            }
-            let mut last = None;
-            for i in 0..=PAGE {
-                let value = ch.volume.point(self.page + i);
-                let p = pos2(
-                    plot.left() + w * i as f32,
-                    plot.bottom() - plot.height() * f32::from(value) * 0.01,
-                );
-                ui.painter()
-                    .vline(p.x, plot.y_range(), Stroke::new(1., GRID));
-                if let Some(prev) = last {
-                    ui.painter().line_segment([prev, p], Stroke::new(2., color));
-                }
-                ui.painter().circle_filled(p, 4.5, color);
-                if i < PAGE {
-                    ui.painter().text(
-                        pos2(p.x + 8., plot.center().y),
-                        Align2::LEFT_CENTER,
-                        format!("{value}%"),
-                        FontId::monospace(11.),
-                        DIM,
-                    );
-                }
-                last = Some(p);
-            }
-        }
-    }
-
     fn editor(&mut self, ui: &mut Ui, phase: f32) {
         self.clamp_selection();
         let ch_idx = self.channel;
@@ -852,6 +540,31 @@ impl Studio {
                 && let Some(idx) = self.song.clone_pattern(pat_idx)
             {
                 self.pattern = idx;
+            }
+            let active_ch = self
+                .song
+                .channels
+                .iter()
+                .filter(|ch| {
+                    self.song.patterns[pat_idx]
+                        .tracks
+                        .get(&ch.id)
+                        .is_some_and(|n| !n.is_empty())
+                })
+                .count();
+            if ui
+                .add_enabled(
+                    self.song.patterns.len() < MAX_PATTERNS && active_ch >= 2,
+                    Button::new("Split"),
+                )
+                .on_hover_text("Split this pattern into one pattern per active channel")
+                .clicked()
+            {
+                let created = self.song.split_pattern_by_channel(pat_idx);
+                if let Some(&first) = created.first() {
+                    self.pattern = first;
+                    self.status = format!("Split into {} channel patterns", created.len());
+                }
             }
             if ui
                 .add_enabled(self.song.patterns.len() > 1, Button::new("×"))
@@ -992,7 +705,8 @@ impl Studio {
         let play_step: Option<f32> = if self.pattern_mode {
             Some(phase * self.song.patterns[pat_idx].steps() as f32)
         } else {
-            let song_step = phase * (self.song.bars * STEPS) as f32;
+            let (loop_start, loop_bars) = self.song.song_loop_bars();
+            let song_step = (loop_start as f32 + phase * loop_bars as f32) * STEPS as f32;
             self.song.clips.iter().find_map(|c| {
                 if c.muted || c.pattern_id != pat_id {
                     return None;
@@ -1562,5 +1276,131 @@ mod tests {
             }],
         );
         assert!(!app.audio_modal);
+    }
+
+    #[test]
+    fn freeform_playlist_clip_ops_zoom_snap_and_loop_range() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        app.song.bars = 8;
+        let kick = app.song.channels[0].id;
+        let snare = app.song.channels[1].id;
+        app.song.patterns[0].tracks.insert(
+            kick,
+            vec![oxyloops_song::Note {
+                step: 0,
+                pitch: 0,
+                length: 1,
+                velocity: 90,
+            }],
+        );
+        app.song.patterns[0].tracks.insert(
+            snare,
+            vec![oxyloops_song::Note {
+                step: 4,
+                pitch: 0,
+                length: 1,
+                velocity: 85,
+            }],
+        );
+
+        let clip_id = app.song.clips[0].id;
+        app.selected_clip = Some(clip_id);
+        app.playlist_snap = 4;
+        app.playlist_zoom = 200.;
+        app.automate = true;
+        app.song.set_loop_range(Some((1, 4)));
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Zoom and loop range stay intact and valid.
+        assert_eq!(app.playlist_zoom, 200.);
+        assert_eq!(app.song.loop_range, Some((1, 4)));
+
+        // Shrinking bars clamps loop_range safely.
+        app.song.bars = 2;
+        app.clamp_selection();
+        assert_eq!(app.song.loop_range, Some((1, 2)));
+        app.song.bars = 8;
+
+        // Tiling right and trimming left on the selected clip keep the song valid.
+        app.song.resize_clip_right(clip_id, 40);
+        app.song.trim_clip_left_from(clip_id, 0, 40, 0, 4);
+        assert_eq!(app.song.clips[0].start_step, 4);
+        assert_eq!(app.song.clips[0].length_steps, 36);
+        assert_eq!(app.song.clips[0].offset_steps, 4);
+        app.song.validate().unwrap();
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Make unique and split by channel produce valid patterns/clips.
+        let unique_pat = app.song.make_clip_unique(clip_id).unwrap();
+        assert_eq!(app.song.patterns[unique_pat].tracks.len(), 2);
+        let split = app.song.split_clip_by_channel(clip_id);
+        assert_eq!(split.len(), 2);
+        app.song.validate().unwrap();
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Delete key removes the selected clip in Arrange mode.
+        run_ui(
+            &ctx,
+            &mut app,
+            vec![Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.selected_clip, None);
+        assert_eq!(app.song.clips.len(), 1);
+    }
+
+    #[test]
+    fn docked_browser_sidebar_toggles_and_loads_samples() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        assert!(!app.browser_open);
+
+        // F8 toggles the docked sample browser sidebar on and off.
+        let f8 = Event::Key {
+            key: Key::F8,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        run_ui(&ctx, &mut app, vec![f8.clone()]);
+        assert!(app.browser_open);
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("synth_hit.wav");
+        let wav = oxyloops_engine::wav(&[0.25; 800]);
+        std::fs::write(&wav_path, &wav).unwrap();
+        let sample = oxyloops_song::Sample::from_wav("synth_hit.wav".into(), &wav).unwrap();
+        app.library.root = Some(dir.path().to_path_buf());
+        app.library.sample = Some(sample.clone());
+
+        // Renders cleanly alongside Arrange, Sampler and Mixer, and hides in full Library view.
+        for view in [View::Arrange, View::Sampler, View::Mixer, View::Library] {
+            app.view = view;
+            run_ui(&ctx, &mut app, vec![]);
+        }
+
+        // Browser path stays session-only and never enters project JSON.
+        let saved = String::from_utf8(app.song.save()).unwrap();
+        assert!(!saved.contains(&dir.path().to_string_lossy().to_string()));
+
+        // Loading via sidebar helper path keeps song valid and supports adding a new channel.
+        app.view = View::Arrange;
+        let idx = app.song.add_sample_channel(sample).unwrap();
+        app.channel = idx;
+        assert_eq!(app.song.channels.len(), 9);
+        assert_eq!(app.view, View::Arrange);
+        app.song.validate().unwrap();
+
+        run_ui(&ctx, &mut app, vec![f8]);
+        assert!(!app.browser_open);
     }
 }

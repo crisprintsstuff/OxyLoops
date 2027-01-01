@@ -50,6 +50,7 @@ Use a synthetic source for visuals. Check that projects still play after
 the source WAV moves and that newly introduced DSP matches the meter tests.
 
 For the library view, use `--library /path/to/test-folder --screenshot target/library.png`.
+For the docked browser sidebar, use `--browser /path/to/test-folder --screenshot target/browser.png`.
 Use synthetic WAV files and inspect the output for private path information.
 For the audio settings modal, use `--audio --screenshot target/audio.png`.
 For a mixer comparison, run the benchmark above, then repeat with

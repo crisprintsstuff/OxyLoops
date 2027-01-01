@@ -1,5 +1,5 @@
 # RFC 0006 — Dynamic channel rack, variable multi-channel patterns and freeform playlist
-Draft for review
+Draft for review (Part 1 merged in PR #6; Part 2 under review)
 
 ## Motivation
 Fixed eight-lane projects, four per-lane banks (`A`–`D`), one-bar patterns,

@@ -57,4 +57,7 @@ Read RFC 0006 before changing the v5 schema in `crates/song/src/lib.rs` or
 JSON. Keep `LiveEngine` voice rebinding keyed by stable `channel.id` so
 reordering or deleting channels never reads stale sample bounds or drops
 buffers on the CPAL callback. Keep Step sequencer and Piano roll usable on
-every channel.
+every channel. Keep freeform playlist clip operations clamped with
+`clamp_loop_range` and phase-preserving `trim_clip_left_from` /
+`split_clip_by_channel`, and keep docked sample browser folder paths, zoom,
+snap and selection strictly session-only (outside project JSON).

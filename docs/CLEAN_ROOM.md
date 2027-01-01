@@ -82,4 +82,15 @@ external implementations were added. Tests cover v1–v4 migration parity,
 dynamic channel reordering/deletion, multi-bar pattern resizing, splitting,
 clip tiling/muting, live block parity and synthetic UI rendering.
 
+## Freeform playlist and docked sample browser
 
+RFC 0006 part 2 replaces the paged 8-bar arrangement grid with a zoomable,
+synchronized 2D scrollable playlist (`crates/desktop/src/ui/playlist.rs`) and
+adds a toggleable docked left sample browser sidebar (`crates/desktop/src/ui/browser.rs`).
+All timeline geometry, snap/zoom math, edge trim/tile handles, loop-range
+ruler brackets, vector favorite stars and context actions were implemented
+directly with egui primitives on top of the existing version 5 schema (no
+schema change and no new dependencies). Song helpers handle loop clamping,
+phase-preserving left-edge trimming and audio-identical `split_clip_by_channel`.
+Tests cover loop clamping, clip trim/resize, split audio parity, UI controls
+and session-only browser path isolation.
