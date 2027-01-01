@@ -1,6 +1,6 @@
 # OxyLoops roadmap
 
-Last updated 2026-12-31. Library and inserts merged. Real-time block engine under review.
+Last updated 2027-01-01. Real-time block engine merged. Dynamic channel rack and multi-bar patterns (RFC 0006 part 1) under review.
 
 ## Usable today
 
@@ -16,11 +16,12 @@ Last updated 2026-12-31. Library and inserts merged. Real-time block engine unde
 - [x] Reorderable lane and master inserts with EQ, compressor, reverb and delay
 - [x] Version 4 projects with bypass state and migration from v1–v3
 - [x] Real-time 256-frame block engine, wait-free CPAL callback, audio device/buffer settings, live CPU/xrun diagnostics and typing-keyboard playing
+- [x] Dynamic channel rack (up to 32 channels), unified variable-length patterns (up to 16 bars), Step/Piano Roll on any channel, and v5 JSON with v1–v4 migration
 - [x] Engine, document, interaction, screenshot and virtual output checks
 
 ## Remaining work
 
-- [ ] **RFC 0006 — Dynamic channel rack, variable multi-channel patterns & freeform playlist**: Remove fixed 8-lane / 4-bank / 1-bar / 32-bar limits, unify step sequencer and piano roll access on every channel, and dock the sample browser for drag-and-drop
+- [ ] **RFC 0006 (part 2) — Freeform zoomable playlist & docked browser**: Sub-bar snap, clip trim/tile, clip mute, Make Unique, Split by Channel, loop brackets, and docked sample browser sidebar
 - [ ] **RFC 0007 — Deep piano roll, sampler envelopes & native synth**: Full 128-note zoomable piano roll (triplets, drag-resize, multi-select, ghost notes, slide notes, per-note velocity/pan), choke groups, DAHDSR sampler envelopes, and clean-room 3-oscillator subtractive synth
 - [ ] **RFC 0008 — Routable mixer, parametric EQ & universal automation clips**: Decoupled mixer tracks with buses, sends, sidechain and dB faders, 7-band parametric EQ plus saturation/filter FX, and arbitrary-target automation clips
 - [ ] **RFC 0009 — MIDI, audio recording, project bundles & cross-platform CI**: MIDI I/O, live audio recording, long audio tracks, zipped project bundles, stem export, autosave/recovery, physical device listening, and Windows/macOS CI

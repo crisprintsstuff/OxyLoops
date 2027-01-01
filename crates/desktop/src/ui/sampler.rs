@@ -18,19 +18,19 @@ impl Studio {
         });
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
-            for (i, name) in NAMES.iter().enumerate() {
-                let title = if self.song.lanes[i].sample.is_some() {
-                    format!("{name}  •")
+            for (i, ch) in self.song.channels.iter().enumerate() {
+                let title = if ch.sample.is_some() {
+                    format!("{}  •", ch.name)
                 } else {
-                    name.to_string()
+                    ch.name.clone()
                 };
-                let button = if self.lane == i {
-                    accent(&title, COLORS[i])
+                let button = if self.channel == i {
+                    accent(&title, COLORS[ch.color % 8])
                 } else {
                     Button::new(title)
                 };
                 if ui.add(button).clicked() {
-                    self.lane = i;
+                    self.channel = i;
                     if !self.audio.status().0 {
                         self.audio.stop();
                     }
@@ -38,16 +38,18 @@ impl Studio {
             }
         });
         ui.add_space(14.);
-        let index = self.lane;
-        let color = COLORS[index];
-        let lane = &mut self.song.lanes[index];
-        let Some(sample) = &mut lane.sample else {
+        let index = self.channel.min(self.song.channels.len().saturating_sub(1));
+        let ch = &mut self.song.channels[index];
+        let color = COLORS[ch.color % 8];
+        let ch_name = ch.name.clone();
+        let is_drum = ch.generator.drum_voice().is_some();
+        let Some(sample) = &mut ch.sample else {
             Frame::new().fill(BG).corner_radius(8.).show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), 276.));
                 ui.vertical_centered(|ui| {
                     ui.add_space(91.);
                     ui.label(
-                        RichText::new(format!("Drop a WAV to replace {}", NAMES[index]))
+                        RichText::new(format!("Drop a WAV to replace {ch_name}"))
                             .size(20.)
                             .color(color),
                     );
@@ -110,7 +112,7 @@ impl Studio {
             );
             ui.separator();
             ui.label("Tune");
-            ui.add(DragValue::new(&mut lane.tune).range(-12..=12).suffix(" st"));
+            ui.add(DragValue::new(&mut ch.tune).range(-12..=12).suffix(" st"));
             ui.toggle_value(&mut sample.reverse, "Reverse");
         });
         ui.add_space(12.);
@@ -129,14 +131,21 @@ impl Studio {
             remove = ui.button("Restore synth").clicked();
             let seconds = (sample.end - sample.start) as f32
                 / sample.rate as f32
-                / 2f32.powf(f32::from(lane.tune) / 12.);
+                / 2f32.powf(f32::from(ch.tune) / 12.);
             ui.monospace(format!("{seconds:.3} s at root"));
         });
         ui.add_space(12.);
-        ui.colored_label(DIM,if index<6{"One-shot    •    Each step plays the entire selected region. Stop transport to audition."}else{"Pitched    •    Lowest key plays at root. Note length limits playback. Stop transport to audition."});
+        ui.colored_label(
+            DIM,
+            if is_drum {
+                "One-shot on 1-step hits    •    Longer notes in Piano roll gate playback. Stop transport to audition."
+            } else {
+                "Pitched    •    Lowest key plays at root. Note length limits playback. Stop transport to audition."
+            },
+        );
         ui.colored_label(DIM,"Drag near either edge to trim. Edits leave the source WAV untouched. Save includes the full recording.");
         if remove {
-            lane.sample = None;
+            ch.sample = None;
             self.audio.stop();
         }
         if audition {

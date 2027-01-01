@@ -3,7 +3,7 @@ mod library;
 mod ui;
 use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
-use oxyloops_song::{Note, Sample, Song};
+use oxyloops_song::{MAX_CHANNELS, MAX_SONG_BARS, Sample, Song, ZERO_LEVELS};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -19,6 +19,13 @@ enum View {
     Sampler,
     Mixer,
     Library,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum EditorMode {
+    #[default]
+    Step,
+    PianoRoll,
 }
 
 enum Finished {
@@ -99,13 +106,14 @@ struct Studio {
     song: Song,
     saved: Song,
     history: History,
-    lane: usize,
+    channel: usize,
+    pattern: usize,
     page: usize,
-    bank: usize,
     pattern_mode: bool,
+    editor_mode: EditorMode,
     focus: bool,
     automate: bool,
-    length: u8,
+    length: u16,
     velocity: u8,
     typing_keys: bool,
     held_keys: HashMap<egui::Key, (usize, u8)>,
@@ -119,7 +127,7 @@ struct Studio {
     job: Option<mpsc::Receiver<Result<Finished, String>>>,
     view: View,
     library: library::Library,
-    bus: usize,
+    bus: Option<usize>,
     slot: usize,
     trim_start: bool,
     meter: oxyloops_song::Levels,
@@ -143,10 +151,11 @@ impl Studio {
             audio_devices,
             audio_notice: String::new(),
             history: History::default(),
-            lane: 0,
+            channel: 0,
+            pattern: 0,
             page: 0,
-            bank: 0,
             pattern_mode: false,
+            editor_mode: EditorMode::Step,
             focus: false,
             automate: false,
             length: 2,
@@ -158,17 +167,29 @@ impl Studio {
             job: None,
             view: View::Arrange,
             library: Default::default(),
-            bus: 0,
+            bus: Some(0),
             slot: 0,
             trim_start: false,
-            meter: Default::default(),
+            meter: ZERO_LEVELS,
             screenshot,
             capture_sent: false,
         }
     }
+    fn clamp_selection(&mut self) {
+        let max_ch = self.song.channels.len().saturating_sub(1);
+        let max_pat = self.song.patterns.len().saturating_sub(1);
+        self.channel = self.channel.min(max_ch);
+        self.pattern = self.pattern.min(max_pat);
+        if let Some(bus) = &mut self.bus {
+            *bus = (*bus).min(max_ch);
+        }
+        self.page = (self.page / 8 * 8).min(MAX_SONG_BARS.saturating_sub(8));
+        let pat_steps = self.song.patterns[self.pattern].steps() as u16;
+        self.length = self.length.clamp(1, pat_steps.max(1));
+    }
     fn refresh(&self) {
         self.audio
-            .refresh(&self.song, self.pattern_mode.then_some(self.bank))
+            .refresh(&self.song, self.pattern_mode.then_some(self.pattern))
     }
     fn release_held_keys(&mut self) {
         if !self.held_keys.is_empty() {
@@ -191,8 +212,8 @@ impl Studio {
         self.background(move || open(&path).map(|s| Finished::Opened(Box::new(s))));
     }
     fn import_wav(&mut self, path: PathBuf) {
-        let lane = self.lane;
-        self.background(move || import(&path).map(|sample| Finished::Imported(lane, sample)));
+        let channel = self.channel.min(MAX_CHANNELS - 1);
+        self.background(move || import(&path).map(|sample| Finished::Imported(channel, sample)));
     }
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.job else { return };
@@ -210,16 +231,19 @@ impl Studio {
                 self.audio.stop();
                 self.song = *song;
                 self.saved = self.song.clone();
+                self.channel = 0;
+                self.pattern = 0;
                 self.page = 0;
-                self.bank = 0;
                 self.pattern_mode = false;
+                self.bus = Some(0);
+                self.clamp_selection();
                 "Project opened".into()
             }
-            Ok(Finished::Imported(lane, sample)) => {
+            Ok(Finished::Imported(channel, sample)) => {
                 self.audio.stop();
-                self.lane = lane;
+                self.channel = channel.min(self.song.channels.len().saturating_sub(1));
                 self.view = View::Sampler;
-                self.song.lanes[lane].sample = Some(sample);
+                self.song.channels[self.channel].sample = Some(sample);
                 "Sample loaded. Project saves include the complete recording.".into()
             }
             Ok(Finished::Saved(song)) => {
@@ -258,29 +282,12 @@ impl Studio {
             }
         });
     }
-    fn toggle_note(&mut self, step: u8, pitch: u8) {
-        let notes = &mut self.song.lanes[self.lane].patterns[self.bank];
-        if let Some(i) = notes.iter().position(|n| n.covers(step, pitch)) {
-            notes.remove(i);
-        } else {
-            let next = notes
-                .iter()
-                .filter(|n| n.pitch == pitch && n.step > step)
-                .map(|n| n.step)
-                .min()
-                .unwrap_or(16);
-            let length = if self.lane < 6 {
-                1
-            } else {
-                self.length.min(next - step)
-            };
-            notes.push(Note {
-                step,
-                pitch,
-                length,
-                velocity: self.velocity,
-            });
-        }
+    fn toggle_note(&mut self, step: u16, pitch: u8, length: u16) {
+        let Some(ch_id) = self.song.channels.get(self.channel).map(|c| c.id) else {
+            return;
+        };
+        self.song
+            .toggle_note(self.pattern, ch_id, step, pitch, length, self.velocity);
     }
     fn capture(&mut self, ctx: &egui::Context) {
         if self.view == View::Library && self.library.busy() {
@@ -323,7 +330,7 @@ impl eframe::App for Studio {
             self.close_prompt = true;
         }
         let before = self.song.clone();
-        let mode = self.pattern_mode.then_some(self.bank);
+        let mode = self.pattern_mode.then_some(self.pattern);
         self.poll(ctx);
         let history = self.interface(ctx);
         if self.job.is_some() {
@@ -335,12 +342,14 @@ impl eframe::App for Studio {
         let held = ctx.input(|i| i.pointer.primary_down());
         if let Some(redo) = history {
             self.history.move_edit(&mut self.song, redo);
+            self.clamp_selection();
             self.refresh();
         } else if self.song != before {
             self.history.record(before, held);
+            self.clamp_selection();
             self.refresh();
-        } else if mode != self.pattern_mode.then_some(self.bank) {
-            self.audio.set_mode(self.pattern_mode, self.bank);
+        } else if mode != self.pattern_mode.then_some(self.pattern) {
+            self.audio.set_mode(self.pattern_mode, self.pattern);
         }
         if !held {
             self.history.gesture = false;
@@ -440,7 +449,7 @@ mod tests {
         let mut song = Song::default();
         let mut sample = import(&path).unwrap();
         sample.start = 1;
-        song.lanes[1].sample = Some(sample);
+        song.channels[1].sample = Some(sample);
         let project = dir.path().join("project.json");
         write_new(&project, &song.save()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);

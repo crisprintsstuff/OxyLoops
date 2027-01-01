@@ -1,5 +1,5 @@
 # RFC 0005 — Real-time block audio engine, device controls and typing keyboard
-Draft for review
+Implemented (PR #5)
 
 ## Motivation
 Whole-song background rendering (`Song::mix`) averages 119–205 ms at 32 bars,

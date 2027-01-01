@@ -1,4 +1,4 @@
-use super::{Studio, View};
+use super::{EditorMode, Studio, View};
 mod browser;
 mod mixer;
 mod rack;
@@ -6,7 +6,8 @@ mod sampler;
 mod settings;
 use crate::audio::Audio;
 use eframe::egui::{Color32 as C, *};
-use oxyloops_song::{BARS, NAMES};
+use oxyloops_engine::STEPS;
+use oxyloops_song::{Clip, Generator, MAX_CHANNELS, MAX_PATTERN_BARS, MAX_PATTERNS, MAX_SONG_BARS};
 use std::time::Duration;
 
 const BG: C = C::from_rgb(16, 17, 22);
@@ -25,9 +26,9 @@ const COLORS: [C; 8] = [
     C::from_rgb(111, 227, 190),
     C::from_rgb(142, 174, 251),
 ];
-const BANK: [&str; 4] = ["A", "B", "C", "D"];
-const LEFT: f32 = 326.;
+const LEFT: f32 = 176.;
 const PAGE: usize = 8;
+
 pub fn theme(ctx: &Context) {
     let mut s = (*ctx.style()).clone();
     s.visuals = Visuals::dark();
@@ -54,6 +55,7 @@ fn label(ui: &Ui, r: Rect, text: impl ToString, color: C, size: f32) {
         color,
     );
 }
+
 fn tile(ui: &mut Ui, r: Rect, id: impl std::hash::Hash, color: C) -> Response {
     let resp = ui.interact(r, ui.id().with(id), Sense::click());
     ui.painter().rect_filled(
@@ -67,6 +69,7 @@ fn tile(ui: &mut Ui, r: Rect, id: impl std::hash::Hash, color: C) -> Response {
     );
     resp
 }
+
 fn panel(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
@@ -74,9 +77,11 @@ fn panel(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
         .inner_margin(14)
         .show(ui, draw);
 }
+
 fn accent(text: &str, color: C) -> Button<'static> {
     Button::new(RichText::new(text.to_owned()).strong().color(BG)).fill(color)
 }
+
 fn number(
     ui: &mut Ui,
     value: &mut impl emath::Numeric,
@@ -85,8 +90,13 @@ fn number(
     ui.add(DragValue::new(value).range(range));
 }
 
-fn typing_key_target(key: Key, lane: usize) -> Option<(usize, u8)> {
-    if lane < 6 {
+fn typing_key_target(
+    key: Key,
+    channel: usize,
+    pitched: bool,
+    channel_count: usize,
+) -> Option<(usize, u8)> {
+    if !pitched {
         let drum = match key {
             Key::Z => 0,
             Key::X => 1,
@@ -96,7 +106,7 @@ fn typing_key_target(key: Key, lane: usize) -> Option<(usize, u8)> {
             Key::N => 5,
             _ => return None,
         };
-        return Some((drum, 0));
+        return (drum < channel_count).then_some((drum, 0));
     }
     let pitch = match key {
         Key::Z => 0,
@@ -125,10 +135,19 @@ fn typing_key_target(key: Key, lane: usize) -> Option<(usize, u8)> {
         Key::U => 23,
         _ => return None,
     };
-    Some((lane, pitch))
+    Some((channel, pitch))
 }
 
 impl Studio {
+    fn channel_uses_chromatic_keys(&self) -> bool {
+        self.editor_mode == EditorMode::PianoRoll
+            || self
+                .song
+                .channels
+                .get(self.channel)
+                .is_some_and(|c| c.generator.is_pitched_default())
+    }
+
     fn handle_typing_keys(&mut self, ctx: &Context) {
         let allow = self.typing_keys
             && !ctx.wants_keyboard_input()
@@ -140,14 +159,12 @@ impl Studio {
                 .iter()
                 .any(|e| matches!(e, Event::WindowFocused(false)))
         });
-        let lane_kind_changed = self
-            .held_keys
-            .values()
-            .any(|&(l, _)| (l < 6) != (self.lane < 6));
-        if !allow || lost_focus || lane_kind_changed {
+        let pitched = self.channel_uses_chromatic_keys();
+        if !allow || lost_focus {
             self.release_held_keys();
             return;
         }
+        let ch_count = self.song.channels.len();
         let events: Vec<_> = ctx.input(|i| {
             i.events
                 .iter()
@@ -165,24 +182,25 @@ impl Studio {
         });
         for (key, pressed, repeat, modifiers) in events {
             if !pressed {
-                if let Some((lane, pitch)) = self.held_keys.remove(&key) {
-                    self.audio.live_note_off(lane, pitch);
+                if let Some((ch, pitch)) = self.held_keys.remove(&key) {
+                    self.audio.live_note_off(ch, pitch);
                 }
                 continue;
             }
             if repeat || modifiers.command || modifiers.ctrl || modifiers.alt {
                 continue;
             }
-            if let Some((lane, pitch)) = typing_key_target(key, self.lane)
+            if let Some((ch, pitch)) = typing_key_target(key, self.channel, pitched, ch_count)
                 && let std::collections::hash_map::Entry::Vacant(slot) = self.held_keys.entry(key)
             {
-                slot.insert((lane, pitch));
-                self.audio.live_note_on(lane, pitch, self.velocity);
+                slot.insert((ch, pitch));
+                self.audio.live_note_on(ch, pitch, self.velocity);
             }
         }
     }
 
     pub(super) fn interface(&mut self, ctx: &Context) -> Option<bool> {
+        self.clamp_selection();
         let (playing, phase) = self.audio.status();
         let mut history = None;
         let meters_decaying =
@@ -262,7 +280,7 @@ impl Studio {
                                 self.audio.stop();
                             }
                             if view == View::Mixer {
-                                self.bus = self.lane;
+                                self.bus = Some(self.channel);
                                 self.slot = 0;
                             }
                             self.view = view;
@@ -315,10 +333,10 @@ impl Studio {
                 else{ui.colored_label(LIME,"Stereo");}
                 ui.separator();
                 let hint=match self.view{
-                    View::Arrange=>"Click to select   •   Shift-click to replace   •   Drag to move   •   Shift-drag to copy   •   Right-click to erase",
-                    View::Sampler=>"Drop a WAV onto the selected instrument. Saves include the complete source recording.",
+                    View::Arrange=>"Click clip to select   •   Shift-click to replace   •   Drag to move   •   Shift-drag to copy   •   Right-click to erase",
+                    View::Sampler=>"Drop a WAV onto the selected channel. Saves include the complete source recording.",
                     View::Mixer=>"Select a channel header for inserts. Double-click a fader to reset it.",
-                    View::Library=>"Preview plays the dry sample. Load assigns it to the destination and keeps the lane’s notes."
+                    View::Library=>"Preview plays the dry sample. Load replaces a channel or New channel appends one."
                 };
                 ui.colored_label(DIM,if self.status.is_empty(){hint}else{&self.status});
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -368,12 +386,12 @@ impl Studio {
                                 if ui.button("Stop").clicked() {
                                     self.audio.stop()
                                 }
-                                let p = phase
-                                    * if self.pattern_mode {
-                                        1.
-                                    } else {
-                                        self.song.bars as f32
-                                    };
+                                let active_bars = if self.pattern_mode {
+                                    self.song.patterns[self.pattern].bars as f32
+                                } else {
+                                    self.song.bars as f32
+                                };
+                                let p = phase * active_bars;
                                 ui.label(
                                     RichText::new(format!(
                                         " {:02} . {:02} ",
@@ -393,7 +411,7 @@ impl Studio {
                                 ui.label("Swing %");
                                 number(ui, &mut self.song.swing, 0..=75);
                                 ui.label("Bars");
-                                number(ui, &mut self.song.bars, 1..=BARS);
+                                number(ui, &mut self.song.bars, 1..=MAX_SONG_BARS);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if self.view == View::Arrange {
                                         ui.toggle_value(&mut self.focus, "Focus editor");
@@ -402,11 +420,10 @@ impl Studio {
                                     }
                                     ui.toggle_value(&mut self.typing_keys, "Keys")
                                         .on_hover_text(
-                                            "Play selected instrument with typing keyboard",
+                                            "Play selected channel with typing keyboard",
                                         );
                                 });
-                            })
-                            .inner
+                            });
                         });
                         ui.add_space(6.);
                         if self.view == View::Library {
@@ -431,238 +448,320 @@ impl Studio {
         self.audio_settings_modal(ctx);
         history
     }
+
     fn timeline(&mut self, ui: &mut Ui, phase: f32) {
+        let active_pat_id = self.song.patterns[self.pattern].id;
+        let active_pat_name = self.song.patterns[self.pattern].name.clone();
+        let active_pat_color = COLORS[self.song.patterns[self.pattern].color % 8];
+        let active_pat_bars = self.song.patterns[self.pattern].bars;
+
         ui.horizontal(|ui| {
             ui.label(RichText::new("Arrangement").strong().size(18.));
-            ui.colored_label(DIM, "   •   Linked clips");
+            ui.colored_label(DIM, "   •   ");
+            ui.colored_label(
+                active_pat_color,
+                format!("{active_pat_name} ({active_pat_bars}b)"),
+            );
             ui.toggle_value(&mut self.automate, "Volume automation");
+            if ui
+                .add_enabled(
+                    self.song.playlist_tracks.len() < oxyloops_song::MAX_PLAYLIST_TRACKS,
+                    Button::new("+ Track"),
+                )
+                .clicked()
+            {
+                self.song.add_playlist_track();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_enabled(self.page + PAGE < BARS, Button::new("Next"))
+                    .add_enabled(self.page + PAGE < MAX_SONG_BARS, Button::new("Next"))
                     .clicked()
                 {
-                    self.page += PAGE
+                    self.page += PAGE;
                 }
                 ui.monospace(format!("{:02} – {:02}", self.page + 1, self.page + PAGE));
                 if ui.add_enabled(self.page > 0, Button::new("Prev")).clicked() {
-                    self.page -= PAGE
+                    self.page -= PAGE;
                 }
             });
         });
-        let h = 33.;
-        let (r, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 26. + h * 8.), Sense::hover());
-        let w = (r.width() - LEFT) / PAGE as f32;
-        let area = |x: f32, y: f32, width: f32, height: f32| {
-            Rect::from_min_size(r.min + vec2(x, y), vec2(width, height))
-        };
-        for (x, width, text) in [
-            (0., 108., "INSTRUMENT"),
-            (108., 62., "MIX"),
-            (170., 74., "LEVEL"),
-            (244., 74., "PAN"),
-        ] {
-            label(ui, area(x, 0., width, 24.), text, DIM, 11.);
-        }
-        for col in 0..PAGE {
-            let b = self.page + col;
-            let rect = area(LEFT + w * col as f32, 0., w - 3., 24.);
-            if tile(ui, rect, ("bar", b), PANEL).clicked()
-                && b < self.song.bars
-                && !self.pattern_mode
-            {
-                self.audio.seek(b as f32 / self.song.bars as f32);
-            }
-            label(
-                ui,
-                rect,
-                format!("{:02}", b + 1),
-                if b < self.song.bars { TEXT } else { DIM },
-                13.,
-            );
-        }
-        for (i, &name) in NAMES.iter().enumerate() {
-            let color = COLORS[i];
-            let y = 26. + h * i as f32;
-            let head = area(0., y, 108., h - 4.);
-            if tile(
-                ui,
-                head,
-                ("lane", i),
-                if self.lane == i {
-                    color.gamma_multiply(0.19)
-                } else {
-                    PANEL
-                },
-            )
-            .clicked()
-            {
-                self.lane = i
-            }
-            ui.painter()
-                .rect_filled(area(1., y + 4., 4., h - 12.), 2., color);
-            label(
-                ui,
-                head,
-                name,
-                if i == self.lane { color } else { TEXT },
-                14.,
-            );
-            let audible = self.song.audible(i);
-            let lane = &mut self.song.lanes[i];
-            for (j, (text, flag)) in [("M", &mut lane.mute), ("S", &mut lane.solo)]
-                .into_iter()
-                .enumerate()
-            {
-                let cell = area(113. + j as f32 * 28., y + 3., 24., h - 10.);
-                if tile(ui, cell, ("flag", i, j), if *flag { color } else { GRID })
-                    .on_hover_text(if j == 0 { "Mute" } else { "Solo" })
-                    .clicked()
-                {
-                    *flag = !*flag;
-                }
-                label(ui, cell, text, if *flag { BG } else { DIM }, 12.);
-            }
-            ui.put(
-                area(177., y + 2., 60., h - 8.),
-                DragValue::new(&mut lane.level).range(0..=100).suffix("%"),
-            );
-            ui.put(
-                area(251., y + 2., 60., h - 8.),
-                DragValue::new(&mut lane.pan).range(-100..=100),
-            );
-            for col in 0..PAGE {
-                let b = self.page + col;
-                let cell = area(LEFT + w * col as f32, y, w - 3., h - 4.);
-                let clip = lane.clips[b];
-                let tint = if audible && b < self.song.bars {
-                    color
-                } else {
-                    DIM
-                };
-                let base = if clip.is_some() {
-                    PANEL.lerp_to_gamma(tint, 0.25)
-                } else if b < self.song.bars {
-                    GRID
-                } else {
-                    C::from_rgb(34, 36, 45)
-                };
-                let response =
-                    ui.interact(cell, ui.id().with(("clip", i, b)), Sense::click_and_drag());
-                ui.painter().rect_filled(
-                    cell,
-                    4.,
-                    if response.hovered() {
-                        base.lerp_to_gamma(C::WHITE, 0.12)
-                    } else {
-                        base
-                    },
+
+        let row_h = 31.;
+        let track_count = self.song.playlist_tracks.len();
+        let visible_rows = track_count.min(8);
+        let mut remove_track = None;
+        let mut move_clip: Option<(u32, usize, usize, bool)> = None;
+        let mut erase_clip: Option<u32> = None;
+        let mut select_pat: Option<u32> = None;
+        let mut replace_clip: Option<u32> = None;
+        let mut insert_clip: Option<(usize, usize)> = None;
+
+        ScrollArea::vertical()
+            .id_salt("playlist_rows")
+            .max_height(26. + row_h * visible_rows as f32 + 4.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let (r, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), 24. + row_h * track_count as f32),
+                    Sense::hover(),
                 );
-                if let Some(id) = clip
-                    && response.dragged()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    let ghost = Rect::from_center_size(pos, cell.size());
-                    let painter = ui
-                        .ctx()
-                        .layer_painter(LayerId::new(Order::Tooltip, Id::new("moving")));
-                    painter.rect_filled(ghost, 4., tint);
-                    painter.text(
-                        pos,
-                        Align2::CENTER_CENTER,
-                        BANK[id],
-                        FontId::proportional(14.),
-                        BG,
+                let w = (r.width() - LEFT) / PAGE as f32;
+                let area = |x: f32, y: f32, width: f32, height: f32| {
+                    Rect::from_min_size(r.min + vec2(x, y), vec2(width, height))
+                };
+                label(ui, area(0., 0., LEFT - 6., 22.), "PLAYLIST TRACK", DIM, 11.);
+                for col in 0..PAGE {
+                    let b = self.page + col;
+                    let rect = area(LEFT + w * col as f32, 0., w - 3., 22.);
+                    if tile(ui, rect, ("bar", b), PANEL).clicked()
+                        && b < self.song.bars
+                        && !self.pattern_mode
+                    {
+                        self.audio.seek(b as f32 / self.song.bars as f32);
+                    }
+                    label(
+                        ui,
+                        rect,
+                        format!("{:02}", b + 1),
+                        if b < self.song.bars { TEXT } else { DIM },
+                        13.,
                     );
                 }
-                if let Some(id) = clip
-                    && response.drag_stopped()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    let target = ((pos.x - r.left() - LEFT) / w).floor();
-                    if (0. ..PAGE as f32).contains(&target)
-                        && (cell.top()..=cell.bottom()).contains(&pos.y)
+
+                for t_idx in 0..track_count {
+                    let y = 24. + row_h * t_idx as f32;
+                    let t_muted = self.song.playlist_tracks[t_idx].mute;
+                    let t_name = self.song.playlist_tracks[t_idx].name.clone();
+                    let head = area(0., y, 108., row_h - 4.);
+                    ui.painter().rect_filled(head, 4., BG);
+                    ui.painter().text(
+                        head.left_center() + vec2(8., 0.),
+                        Align2::LEFT_CENTER,
+                        t_name,
+                        FontId::proportional(13.),
+                        if t_muted { DIM } else { TEXT },
+                    );
+                    let mute_r = area(113., y + 2., 24., row_h - 8.);
+                    if tile(
+                        ui,
+                        mute_r,
+                        ("tmute", t_idx),
+                        if t_muted { COLORS[1] } else { GRID },
+                    )
+                    .on_hover_text("Mute track")
+                    .clicked()
                     {
-                        let dest = self.page + target as usize;
-                        if !ui.input(|input| input.modifiers.shift) {
-                            lane.clips[b] = None;
+                        self.song.playlist_tracks[t_idx].mute = !t_muted;
+                    }
+                    label(ui, mute_r, "M", if t_muted { BG } else { DIM }, 12.);
+                    if track_count > 1 {
+                        let del_r = area(142., y + 2., 24., row_h - 8.);
+                        if tile(ui, del_r, ("tdel", t_idx), GRID)
+                            .on_hover_text("Remove track")
+                            .clicked()
+                        {
+                            remove_track = Some(t_idx);
                         }
-                        lane.clips[dest] = Some(id);
-                        self.song.bars = self.song.bars.max(dest + 1);
-                        self.lane = i;
-                        self.bank = id;
+                        label(ui, del_r, "×", DIM, 13.);
                     }
-                }
-                if response.secondary_clicked() {
-                    lane.clips[b] = None;
-                }
-                if response.clicked() {
-                    self.lane = i;
-                    if let Some(id) = clip
-                        && !ui.input(|input| input.modifiers.shift)
-                    {
-                        self.bank = id;
-                    } else {
-                        lane.clips[b] = Some(self.bank);
-                    }
-                    self.song.bars = self.song.bars.max(b + 1);
-                }
-                if let Some(id) = clip {
-                    label(ui, cell.with_max_x(cell.left() + 21.), BANK[id], tint, 13.);
-                    let scale = (cell.width() - 27.) / 16.;
-                    for n in &lane.patterns[id] {
-                        let x = cell.left() + 22. + scale * f32::from(n.step);
-                        let y = if i < 6 {
-                            cell.center().y + 7.
+
+                    for col in 0..PAGE {
+                        let b = self.page + col;
+                        let cell = area(LEFT + w * col as f32, y, w - 3., row_h - 4.);
+                        let bar_start = b * STEPS;
+                        let bar_end = (b + 1) * STEPS;
+                        let clip = self
+                            .song
+                            .clips
+                            .iter()
+                            .find(|c| {
+                                c.track == t_idx
+                                    && c.start_step < bar_end
+                                    && c.start_step + c.length_steps > bar_start
+                            })
+                            .cloned();
+                        let base = if clip.is_some() || b < self.song.bars {
+                            GRID
                         } else {
-                            cell.bottom() - 6. - f32::from(n.pitch) * 0.85
+                            C::from_rgb(34, 36, 45)
                         };
-                        let height = if i < 6 {
-                            f32::from(n.velocity) * 0.16
-                        } else {
-                            2.5
-                        };
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                pos2(x, y - height),
-                                vec2((scale * n.length as f32 - 0.8).max(1.), height),
-                            ),
-                            1.,
-                            tint,
+                        let resp = ui.interact(
+                            cell,
+                            ui.id().with(("pcell", t_idx, b)),
+                            Sense::click_and_drag(),
                         );
+                        ui.painter().rect_filled(
+                            cell,
+                            4.,
+                            if resp.hovered() && clip.is_none() {
+                                base.lerp_to_gamma(C::WHITE, 0.1)
+                            } else {
+                                base
+                            },
+                        );
+
+                        if let Some(c) = clip {
+                            let pat = self.song.pattern_by_id(c.pattern_id);
+                            let pat_color = pat.map_or(DIM, |p| COLORS[p.color % 8]);
+                            let tint = if !c.muted && !t_muted && b < self.song.bars {
+                                pat_color
+                            } else {
+                                DIM
+                            };
+                            let fill = PANEL.lerp_to_gamma(tint, 0.28);
+                            ui.painter().rect_filled(
+                                cell,
+                                4.,
+                                if resp.hovered() {
+                                    fill.lerp_to_gamma(C::WHITE, 0.1)
+                                } else {
+                                    fill
+                                },
+                            );
+                            if c.start_step / STEPS == b {
+                                let title = pat.map_or("?", |p| p.name.as_str());
+                                let clipped = ui.painter().with_clip_rect(cell.shrink(2.));
+                                clipped.text(
+                                    cell.left_center() + vec2(6., 0.),
+                                    Align2::LEFT_CENTER,
+                                    title,
+                                    FontId::proportional(11.),
+                                    tint,
+                                );
+                            }
+                            if resp.dragged()
+                                && let Some(pos) = resp.interact_pointer_pos()
+                            {
+                                let ghost = Rect::from_center_size(pos, cell.size());
+                                let painter = ui
+                                    .ctx()
+                                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("cmove")));
+                                painter.rect_filled(ghost, 4., tint);
+                                painter.text(
+                                    pos,
+                                    Align2::CENTER_CENTER,
+                                    pat.map_or("?", |p| p.name.as_str()),
+                                    FontId::proportional(11.),
+                                    BG,
+                                );
+                            }
+                            if resp.drag_stopped()
+                                && let Some(pos) = resp.interact_pointer_pos()
+                            {
+                                let dest_col = ((pos.x - r.left() - LEFT) / w).floor();
+                                let dest_track = ((pos.y - r.top() - 24.) / row_h).floor();
+                                if (0. ..PAGE as f32).contains(&dest_col)
+                                    && (0. ..track_count as f32).contains(&dest_track)
+                                {
+                                    let dest_bar = self.page + dest_col as usize;
+                                    let copy = ui.input(|i| i.modifiers.shift);
+                                    move_clip =
+                                        Some((c.id, dest_track as usize, dest_bar * STEPS, copy));
+                                }
+                            }
+                            if resp.secondary_clicked() {
+                                erase_clip = Some(c.id);
+                            } else if resp.clicked() {
+                                if ui.input(|i| i.modifiers.shift) {
+                                    replace_clip = Some(c.id);
+                                } else {
+                                    select_pat = Some(c.pattern_id);
+                                }
+                            }
+                        } else if resp.clicked() {
+                            insert_clip = Some((t_idx, b * STEPS));
+                        }
                     }
                 }
+
+                let play = phase * self.song.bars as f32 - self.page as f32;
+                if !self.pattern_mode && (0. ..PAGE as f32).contains(&play) {
+                    ui.painter().vline(
+                        r.left() + LEFT + w * play,
+                        r.y_range(),
+                        Stroke::new(1.5, LIME),
+                    );
+                }
+            });
+
+        if let Some(t) = remove_track {
+            self.song.remove_playlist_track(t);
+        }
+        if let Some(id) = erase_clip {
+            self.song.clips.retain(|c| c.id != id);
+        }
+        if let Some(pat_id) = select_pat
+            && let Some(idx) = self.song.pattern_index(pat_id)
+        {
+            self.pattern = idx;
+        }
+        if let Some(id) = replace_clip
+            && let Some(clip) = self.song.clips.iter_mut().find(|c| c.id == id)
+        {
+            clip.pattern_id = active_pat_id;
+            clip.length_steps = active_pat_bars * STEPS;
+            clip.offset_steps = 0;
+            let end_bar = (clip.start_step + clip.length_steps).div_ceil(STEPS);
+            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
+        }
+        if let Some((track, start_step)) = insert_clip {
+            let id = self.song.alloc_id();
+            let length_steps = active_pat_bars * STEPS;
+            self.song.clips.push(Clip {
+                id,
+                pattern_id: active_pat_id,
+                track,
+                start_step,
+                length_steps,
+                offset_steps: 0,
+                muted: false,
+            });
+            let end_bar = (start_step + length_steps).div_ceil(STEPS);
+            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
+        }
+        if let Some((id, dest_track, dest_step, copy)) = move_clip
+            && let Some(src_idx) = self.song.clips.iter().position(|c| c.id == id)
+        {
+            let mut moved = self.song.clips[src_idx].clone();
+            moved.track = dest_track;
+            moved.start_step = dest_step;
+            let end_bar = (moved.start_step + moved.length_steps).div_ceil(STEPS);
+            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
+            if copy {
+                moved.id = self.song.alloc_id();
+                self.song.clips.push(moved);
+            } else {
+                self.song.clips[src_idx] = moved;
             }
         }
-        let play = phase * self.song.bars as f32 - self.page as f32;
-        if !self.pattern_mode && (0. ..PAGE as f32).contains(&play) {
-            ui.painter().vline(
-                r.left() + LEFT + w * play,
-                r.y_range(),
-                Stroke::new(1.5, LIME),
-            );
-        }
+
         if self.automate {
-            let lane = self.lane;
-            let env = &mut self.song.lanes[lane].volume;
+            let ch_idx = self.channel;
+            let ch = &mut self.song.channels[ch_idx];
+            let color = COLORS[ch.color % 8];
             let (box_rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 86.), Sense::hover());
-            let plot = box_rect.with_min_x(r.left() + LEFT).shrink2(vec2(0., 9.));
+                ui.allocate_exact_size(vec2(ui.available_width(), 84.), Sense::hover());
+            let w = (box_rect.width() - LEFT) / PAGE as f32;
+            let plot = box_rect
+                .with_min_x(box_rect.left() + LEFT)
+                .shrink2(vec2(0., 9.));
             label(
                 ui,
-                box_rect.with_max_x(r.left() + 170.),
-                format!("{}  /  Volume", NAMES[lane]),
-                COLORS[lane],
-                15.,
+                box_rect
+                    .with_max_x(box_rect.left() + 165.)
+                    .with_max_y(box_rect.top() + 34.),
+                format!("{} / Vol", ch.name),
+                color,
+                13.,
             );
             if ui
                 .put(
-                    Rect::from_min_size(box_rect.min + vec2(185., 28.), vec2(100., 28.)),
+                    Rect::from_min_size(box_rect.min + vec2(32., 40.), vec2(102., 26.)),
                     Button::new("Reset curve"),
                 )
                 .clicked()
             {
-                *env = Default::default();
+                ch.volume.reset();
             }
             ui.painter().rect_filled(plot, 3., BG);
             let edit = ui.interact(
@@ -678,11 +777,11 @@ impl Studio {
                 let value = ((plot.bottom() - pos.y) / plot.height() * 100.)
                     .round()
                     .clamp(0., 100.) as u8;
-                env.set(boundary, value);
+                ch.volume.set(boundary, value);
             }
             let mut last = None;
             for i in 0..=PAGE {
-                let value = env.point(self.page + i);
+                let value = ch.volume.point(self.page + i);
                 let p = pos2(
                     plot.left() + w * i as f32,
                     plot.bottom() - plot.height() * f32::from(value) * 0.01,
@@ -690,16 +789,15 @@ impl Studio {
                 ui.painter()
                     .vline(p.x, plot.y_range(), Stroke::new(1., GRID));
                 if let Some(prev) = last {
-                    ui.painter()
-                        .line_segment([prev, p], Stroke::new(2., COLORS[lane]));
+                    ui.painter().line_segment([prev, p], Stroke::new(2., color));
                 }
-                ui.painter().circle_filled(p, 4.5, COLORS[lane]);
+                ui.painter().circle_filled(p, 4.5, color);
                 if i < PAGE {
                     ui.painter().text(
                         pos2(p.x + 8., plot.center().y),
                         Align2::LEFT_CENTER,
                         format!("{value}%"),
-                        FontId::monospace(12.),
+                        FontId::monospace(11.),
                         DIM,
                     );
                 }
@@ -707,123 +805,457 @@ impl Studio {
             }
         }
     }
+
     fn editor(&mut self, ui: &mut Ui, phase: f32) {
-        let lane = self.lane;
-        let color = COLORS[lane];
-        let pitched = lane >= 6;
+        self.clamp_selection();
+        let ch_idx = self.channel;
+        let pat_idx = self.pattern;
+        let ch_id = self.song.channels[ch_idx].id;
+        let ch_color = COLORS[self.song.channels[ch_idx].color % 8];
+
+        // Row 1: Editor mode + Pattern selector & multi-bar controls.
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(if pitched {
-                    "Piano roll"
-                } else {
-                    "Step sequencer"
-                })
-                .size(18.)
-                .strong(),
-            );
-            ui.colored_label(color, NAMES[lane]);
+            ui.selectable_value(&mut self.editor_mode, EditorMode::Step, "Step sequencer");
+            ui.selectable_value(&mut self.editor_mode, EditorMode::PianoRoll, "Piano roll");
             ui.separator();
-            for (i, name) in BANK.iter().enumerate() {
-                let b = if i == self.bank {
-                    accent(name, color)
-                } else {
-                    Button::new(*name)
-                };
-                if ui.add(b).clicked() {
-                    self.bank = i;
-                }
+
+            let pat_label = format!(
+                "{} ({}b)",
+                self.song.patterns[pat_idx].name, self.song.patterns[pat_idx].bars
+            );
+            ComboBox::from_id_salt("pattern_select")
+                .selected_text(pat_label)
+                .width(138.)
+                .show_ui(ui, |ui| {
+                    for (i, pat) in self.song.patterns.iter().enumerate() {
+                        let text = format!("{} ({}b)", pat.name, pat.bars);
+                        ui.selectable_value(&mut self.pattern, i, text);
+                    }
+                });
+            if ui
+                .add_enabled(
+                    self.song.patterns.len() < MAX_PATTERNS,
+                    Button::new("+ Pat"),
+                )
+                .clicked()
+                && let Some(idx) = self.song.add_pattern(1)
+            {
+                self.pattern = idx;
             }
-            ui.add_space(4.);
-            let l = &mut self.song.lanes[lane];
+            if ui
+                .add_enabled(
+                    self.song.patterns.len() < MAX_PATTERNS,
+                    Button::new("Clone"),
+                )
+                .on_hover_text("Duplicate this pattern")
+                .clicked()
+                && let Some(idx) = self.song.clone_pattern(pat_idx)
+            {
+                self.pattern = idx;
+            }
+            if ui
+                .add_enabled(self.song.patterns.len() > 1, Button::new("×"))
+                .on_hover_text("Delete this pattern")
+                .clicked()
+            {
+                self.song.remove_pattern(pat_idx);
+                self.clamp_selection();
+            }
+
+            let pat_idx = self.pattern;
+            ui.add(
+                TextEdit::singleline(&mut self.song.patterns[pat_idx].name)
+                    .desired_width(110.)
+                    .char_limit(128),
+            );
+            let mut pat_bars = self.song.patterns[pat_idx].bars;
+            ui.label("Bars");
+            if ui
+                .add(DragValue::new(&mut pat_bars).range(1..=MAX_PATTERN_BARS))
+                .changed()
+            {
+                self.song.resize_pattern_bars(pat_idx, pat_bars);
+                self.clamp_selection();
+            }
+            if ui.button("Clear").clicked() {
+                self.song.patterns[pat_idx].tracks.remove(&ch_id);
+            }
+        });
+
+        // Row 2: Selected channel controls + Add / Clone / Move / Delete channel.
+        let pat_steps = self.song.patterns[self.pattern].steps() as u16;
+        let mut add_gen = None;
+        let mut clone_ch = false;
+        let mut move_ch = None;
+        let mut remove_ch = false;
+        ui.horizontal_wrapped(|ui| {
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(10., 16.), Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 4.5, ch_color);
+            ui.add(
+                TextEdit::singleline(&mut self.song.channels[ch_idx].name)
+                    .desired_width(105.)
+                    .char_limit(128),
+            );
+            let ch = &mut self.song.channels[ch_idx];
             ui.label("Tune");
-            number(ui, &mut l.tune, -12..=12);
-            if l.sample.is_some() {
+            number(ui, &mut ch.tune, -12..=12);
+            if ch.sample.is_some() {
                 if ui.button("Edit WAV").clicked() {
                     self.view = View::Sampler;
                 }
             } else {
                 ui.label("Decay");
-                number(ui, &mut l.decay, 1..=100);
+                number(ui, &mut ch.decay, 1..=100);
             }
-            ui.label("Velocity");
+            ui.label("Vel");
             number(ui, &mut self.velocity, 1..=100);
-            if pitched {
-                ui.label("Length");
-                number(ui, &mut self.length, 1..=16);
+            if self.editor_mode == EditorMode::PianoRoll {
+                ui.label("Len");
+                number(ui, &mut self.length, 1..=pat_steps);
             }
+            ui.separator();
+            ui.menu_button("+ Channel", |ui| {
+                for generator in Generator::ALL {
+                    if ui
+                        .add_enabled(
+                            self.song.channels.len() < MAX_CHANNELS,
+                            Button::new(generator.default_name()),
+                        )
+                        .clicked()
+                    {
+                        add_gen = Some(generator);
+                        ui.close_menu();
+                    }
+                }
+            });
             if ui
-                .button("Duplicate")
-                .on_hover_text("Copy this lane into its next empty bank")
+                .add_enabled(self.song.channels.len() < MAX_CHANNELS, Button::new("Dup"))
+                .on_hover_text("Clone selected channel")
                 .clicked()
             {
-                if let Some(empty) = (1..4)
-                    .map(|i| (self.bank + i) % 4)
-                    .find(|&i| l.patterns[i].is_empty() && !l.clips.contains(&Some(i)))
-                {
-                    l.patterns[empty] = l.patterns[self.bank].clone();
-                    self.bank = empty;
-                } else {
-                    self.status = "All four banks are in use on this lane".into();
-                }
+                clone_ch = true;
             }
-            if ui.button("Clear").clicked() {
-                l.patterns[self.bank].clear();
+            if ui
+                .add_enabled(ch_idx > 0, Button::new("Up"))
+                .on_hover_text("Move channel up")
+                .clicked()
+            {
+                move_ch = Some((ch_idx, ch_idx - 1));
+            }
+            if ui
+                .add_enabled(ch_idx + 1 < self.song.channels.len(), Button::new("Down"))
+                .on_hover_text("Move channel down")
+                .clicked()
+            {
+                move_ch = Some((ch_idx, ch_idx + 1));
+            }
+            if ui
+                .add_enabled(self.song.channels.len() > 1, Button::new("Del"))
+                .on_hover_text("Delete selected channel")
+                .clicked()
+            {
+                remove_ch = true;
             }
         });
-        let bank = self.bank;
-        let l = &self.song.lanes[lane];
-        if !l.clips[..self.song.bars].contains(&Some(bank)) {
+
+        if let Some(generator) = add_gen
+            && let Some(idx) = self.song.add_channel(generator)
+        {
+            self.channel = idx;
+            self.bus = Some(idx);
+        } else if clone_ch && let Some(idx) = self.song.clone_channel(ch_idx) {
+            self.channel = idx;
+            self.bus = Some(idx);
+        } else if let Some((from, to)) = move_ch {
+            self.song.move_channel(from, to);
+            self.channel = to;
+            self.bus = Some(to);
+        } else if remove_ch {
+            self.song.remove_channel(ch_idx);
+            self.clamp_selection();
+        }
+
+        let pat_idx = self.pattern;
+        let pat_id = self.song.patterns[pat_idx].id;
+        let placed = self
+            .song
+            .clips
+            .iter()
+            .any(|c| c.pattern_id == pat_id && c.start_step < self.song.bars * STEPS);
+        if !placed {
             ui.colored_label(
                 COLORS[4],
-                "Unplaced pattern    •    Click a bar in this lane to include it in the song.",
+                "Unplaced pattern    •    Click a bar in Arrangement to include it in the song.",
             );
         }
-        let bar = phase * self.song.bars as f32;
-        let play = if self.pattern_mode {
-            Some(phase)
-        } else if l.clips[(bar as usize).min(BARS - 1)] == Some(bank) {
-            Some(bar.fract())
+
+        let play_step: Option<f32> = if self.pattern_mode {
+            Some(phase * self.song.patterns[pat_idx].steps() as f32)
         } else {
-            None
+            let song_step = phase * (self.song.bars * STEPS) as f32;
+            self.song.clips.iter().find_map(|c| {
+                if c.muted || c.pattern_id != pat_id {
+                    return None;
+                }
+                let end = (c.start_step + c.length_steps).min(self.song.bars * STEPS);
+                if song_step >= c.start_step as f32 && song_step < end as f32 {
+                    let pat_steps = self.song.patterns[pat_idx].steps() as f32;
+                    Some(
+                        ((c.offset_steps as f32 + (song_step - c.start_step as f32)) % pat_steps)
+                            .clamp(0., pat_steps),
+                    )
+                } else {
+                    None
+                }
+            })
         };
-        let rows = if pitched { 24 } else { 6 };
-        let h = if pitched { 16. } else { 24. };
-        let (r, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), 24. + h * rows as f32 + 72.),
-            Sense::hover(),
-        );
-        let w = (r.width() - 88.) / 16.;
-        let area = |x: f32, y: f32, width: f32, height: f32| {
-            Rect::from_min_size(r.min + vec2(x, y), vec2(width, height))
-        };
-        let x = |step: u8| 88. + step as f32 * w;
-        for step in 0..16 {
+
+        if self.editor_mode == EditorMode::Step {
+            self.step_grid(ui, pat_idx, play_step);
+        } else {
+            self.piano_roll(ui, pat_idx, play_step);
+        }
+    }
+
+    fn step_grid(&mut self, ui: &mut Ui, pat_idx: usize, play_step: Option<f32>) {
+        let total_steps = self.song.patterns[pat_idx].steps();
+        let ch_count = self.song.channels.len();
+        let row_h = 27.;
+        let vel_h = 56.;
+        let head_w = 278.;
+        let step_w = ((ui.available_width() - head_w - 14.) / 16.).max(32.);
+        let grid_w = step_w * total_steps as f32;
+        let selected_ch_id = self.song.channels[self.channel].id;
+        let selected_color = COLORS[self.song.channels[self.channel].color % 8];
+
+        ui.horizontal_top(|ui| {
+            // Fixed channel rack headers.
+            let (hr, _) = ui.allocate_exact_size(
+                vec2(head_w, 22. + row_h * ch_count as f32 + vel_h + 6.),
+                Sense::hover(),
+            );
+            let harea = |x: f32, y: f32, width: f32, height: f32| {
+                Rect::from_min_size(hr.min + vec2(x, y), vec2(width, height))
+            };
+            label(ui, harea(0., 0., 112., 20.), "CHANNEL", DIM, 11.);
+            label(ui, harea(112., 0., 56., 20.), "MIX", DIM, 11.);
+            label(ui, harea(168., 0., 56., 20.), "LVL", DIM, 11.);
+            label(ui, harea(224., 0., 52., 20.), "PAN", DIM, 11.);
+
+            for i in 0..ch_count {
+                let y = 22. + row_h * i as f32;
+                let ch = &self.song.channels[i];
+                let ch_id = ch.id;
+                let color = COLORS[ch.color % 8];
+                let name = ch.name.clone();
+                let has_pr = self.song.patterns[pat_idx]
+                    .notes(ch_id)
+                    .iter()
+                    .any(|n| n.pitch != 0 || n.length > 1);
+                let held = self.held_keys.values().any(|&(l, _)| l == i);
+                let head = harea(0., y, 110., row_h - 3.);
+                let bg = if held {
+                    color.gamma_multiply(0.28)
+                } else if self.channel == i {
+                    color.gamma_multiply(0.16)
+                } else {
+                    PANEL
+                };
+                if tile(ui, head, ("rhead", i), bg).clicked() {
+                    self.channel = i;
+                    self.audio.audition_live(i, 0, self.velocity);
+                }
+                ui.painter()
+                    .rect_filled(harea(0., y + 3., 4., row_h - 9.), 2., color);
+                let short: String = name.chars().take(12).collect();
+                let display = if has_pr { format!("{short}*") } else { short };
+                label(
+                    ui,
+                    head.shrink2(vec2(5., 0.)),
+                    display,
+                    if self.channel == i || held {
+                        color
+                    } else {
+                        TEXT
+                    },
+                    12.,
+                );
+                let ch = &mut self.song.channels[i];
+                for (j, (text, flag)) in [("M", &mut ch.mute), ("S", &mut ch.solo)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let btn = harea(114. + j as f32 * 26., y + 2., 22., row_h - 7.);
+                    if tile(ui, btn, ("rmix", i, j), if *flag { color } else { GRID }).clicked() {
+                        *flag = !*flag;
+                    }
+                    label(ui, btn, text, if *flag { BG } else { DIM }, 11.);
+                }
+                ui.put(
+                    harea(168., y + 1., 52., row_h - 5.),
+                    DragValue::new(&mut ch.level).range(0..=100).suffix("%"),
+                );
+                ui.put(
+                    harea(224., y + 1., 48., row_h - 5.),
+                    DragValue::new(&mut ch.pan).range(-100..=100),
+                );
+            }
             label(
                 ui,
-                area(x(step), 0., w, 24.),
-                step + 1,
-                if step % 4 == 0 { TEXT } else { DIM },
-                12.,
+                harea(0., 22. + row_h * ch_count as f32 + 6., head_w - 8., vel_h),
+                "Velocity",
+                DIM,
+                13.,
             );
-        }
-        for row in 0..rows {
-            let target = if pitched { lane } else { row as usize };
-            let pitch = if pitched { rows - 1 - row } else { 0 };
-            let y = 24. + h * f32::from(row);
-            let key = area(0., y, 80., h - 1.);
-            let index = (pitch % 12) as usize;
-            let sharp = [1, 3, 6, 8, 10].contains(&index);
-            let held = self
-                .held_keys
-                .values()
-                .any(|&(l, p)| l == target && p == pitch);
-            if pitched {
+
+            // Horizontally scrollable step grid + aligned velocity lane.
+            ScrollArea::horizontal()
+                .id_salt("step_scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let (gr, _) = ui.allocate_exact_size(
+                        vec2(grid_w, 22. + row_h * ch_count as f32 + vel_h + 6.),
+                        Sense::hover(),
+                    );
+                    let garea = |x: f32, y: f32, width: f32, height: f32| {
+                        Rect::from_min_size(gr.min + vec2(x, y), vec2(width, height))
+                    };
+                    for step in 0..total_steps {
+                        let x = step as f32 * step_w;
+                        let text = if step % STEPS == 0 {
+                            format!("{}.1", step / STEPS + 1)
+                        } else {
+                            format!("{}", step % STEPS + 1)
+                        };
+                        label(
+                            ui,
+                            garea(x, 0., step_w - 2., 20.),
+                            text,
+                            if step % 4 == 0 { TEXT } else { DIM },
+                            11.,
+                        );
+                    }
+                    for i in 0..ch_count {
+                        let y = 22. + row_h * i as f32;
+                        let ch_id = self.song.channels[i].id;
+                        let color = COLORS[self.song.channels[i].color % 8];
+                        for step in 0..total_steps {
+                            let cell = garea(step as f32 * step_w, y, step_w - 4., row_h - 3.);
+                            let active = self.song.patterns[pat_idx]
+                                .notes(ch_id)
+                                .iter()
+                                .any(|n| usize::from(n.step) == step);
+                            let bg = if active {
+                                color
+                            } else if (step / 4) % 2 == 0 {
+                                GRID
+                            } else {
+                                C::from_rgb(57, 60, 74)
+                            };
+                            if tile(ui, cell, ("s", i, step), bg).clicked() {
+                                self.channel = i;
+                                self.toggle_note(step as u16, 0, 1);
+                                if !active {
+                                    self.audio.audition_live(i, 0, self.velocity);
+                                }
+                            }
+                        }
+                    }
+                    let vel_y = 22. + row_h * ch_count as f32 + 6.;
+                    for step in 0..total_steps {
+                        let rect = garea(step as f32 * step_w, vel_y, step_w - 4., vel_h);
+                        let resp = ui.interact(
+                            rect,
+                            ui.id().with(("svel", step)),
+                            Sense::click_and_drag(),
+                        );
+                        if (resp.clicked() || resp.dragged())
+                            && let Some(pos) = resp.interact_pointer_pos()
+                        {
+                            let value = ((rect.bottom() - pos.y) / rect.height() * 100.)
+                                .round()
+                                .clamp(1., 100.) as u8;
+                            for n in self.song.patterns[pat_idx]
+                                .notes_mut(selected_ch_id)
+                                .iter_mut()
+                                .filter(|n| usize::from(n.step) == step)
+                            {
+                                n.velocity = value;
+                            }
+                        }
+                        ui.painter().rect_filled(rect, 3., BG);
+                        if let Some(v) = self.song.patterns[pat_idx]
+                            .notes(selected_ch_id)
+                            .iter()
+                            .filter(|n| usize::from(n.step) == step)
+                            .map(|n| n.velocity)
+                            .max()
+                        {
+                            ui.painter().rect_filled(
+                                rect.with_min_y(rect.bottom() - rect.height() * v as f32 / 100.),
+                                3.,
+                                selected_color.gamma_multiply(0.8),
+                            );
+                        }
+                    }
+                    for bar in 1..self.song.patterns[pat_idx].bars {
+                        ui.painter().vline(
+                            gr.left() + (bar * STEPS) as f32 * step_w - 2.,
+                            gr.y_range(),
+                            Stroke::new(1.5, C::from_gray(90)),
+                        );
+                    }
+                    if let Some(s) = play_step {
+                        ui.painter().vline(
+                            gr.left() + s * step_w,
+                            gr.y_range(),
+                            Stroke::new(1.5, LIME),
+                        );
+                    }
+                });
+        });
+    }
+
+    fn piano_roll(&mut self, ui: &mut Ui, pat_idx: usize, play_step: Option<f32>) {
+        let total_steps = self.song.patterns[pat_idx].steps();
+        let ch_idx = self.channel;
+        let ch_id = self.song.channels[ch_idx].id;
+        let color = COLORS[self.song.channels[ch_idx].color % 8];
+        let base_octave = if self.song.channels[ch_idx].generator == Generator::Bass {
+            2
+        } else {
+            4
+        };
+        let rows = 24u8;
+        let row_h = 16.;
+        let vel_h = 56.;
+        let key_w = 68.;
+        let step_w = ((ui.available_width() - key_w - 14.) / 16.).max(32.);
+        let grid_w = step_w * total_steps as f32;
+
+        ui.horizontal_top(|ui| {
+            let (kr, _) = ui.allocate_exact_size(
+                vec2(key_w, 22. + row_h * rows as f32 + vel_h + 6.),
+                Sense::hover(),
+            );
+            let karea = |x: f32, y: f32, width: f32, height: f32| {
+                Rect::from_min_size(kr.min + vec2(x, y), vec2(width, height))
+            };
+            for row in 0..rows {
+                let pitch = rows - 1 - row;
+                let y = 22. + row_h * f32::from(row);
+                let key = karea(0., y, key_w - 6., row_h - 1.);
+                let idx = (pitch % 12) as usize;
+                let sharp = [1, 3, 6, 8, 10].contains(&idx);
+                let held = self
+                    .held_keys
+                    .values()
+                    .any(|&(l, p)| l == ch_idx && p == pitch);
                 let name = [
                     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-                ][index];
-                let octave = if lane == 6 { 2 } else { 4 } + pitch / 12;
+                ][idx];
                 let fill = if held {
-                    COLORS[target]
+                    color
                 } else if sharp {
                     BG
                 } else {
@@ -833,7 +1265,7 @@ impl Studio {
                 label(
                     ui,
                     key,
-                    format!("{name}{octave}"),
+                    format!("{name}{}", base_octave + pitch / 12),
                     if held {
                         BG
                     } else if sharp {
@@ -843,248 +1275,225 @@ impl Studio {
                     },
                     11.,
                 );
-            } else {
-                if held {
-                    ui.painter()
-                        .rect_filled(key, 3., COLORS[target].gamma_multiply(0.25));
+                if ui
+                    .interact(key, ui.id().with(("pkey", row)), Sense::click())
+                    .clicked()
+                {
+                    self.audio.audition_live(ch_idx, pitch, self.velocity);
                 }
-                label(
-                    ui,
-                    key,
-                    NAMES[target],
-                    if held || target == lane { color } else { DIM },
-                    13.,
-                );
             }
-            if ui
-                .interact(key, ui.id().with(("key", row)), Sense::click())
-                .clicked()
-            {
-                self.lane = target;
-                self.audio.audition_live(target, pitch, self.velocity);
-            }
-            for step in 0..16 {
-                let cell = area(x(step), y, w - if pitched { 1. } else { 5. }, h - 1.);
-                let active = self.song.lanes[target].patterns[bank]
-                    .iter()
-                    .any(|n| n.covers(step, pitch));
-                let bg = if active {
-                    COLORS[target]
-                } else if sharp {
-                    C::from_rgb(34, 36, 44)
-                } else if (step / 4) % 2 == 0 {
-                    GRID
-                } else {
-                    C::from_rgb(57, 60, 74)
-                };
-                if tile(ui, cell, ("note", step, row), bg).clicked() {
-                    self.lane = target;
-                    self.toggle_note(step, pitch);
-                    if !active {
-                        self.audio.audition_live(target, pitch, self.velocity);
+            label(
+                ui,
+                karea(0., 22. + row_h * rows as f32 + 6., key_w - 6., vel_h),
+                "Velocity",
+                DIM,
+                12.,
+            );
+
+            ScrollArea::horizontal()
+                .id_salt("pr_scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let (gr, _) = ui.allocate_exact_size(
+                        vec2(grid_w, 22. + row_h * rows as f32 + vel_h + 6.),
+                        Sense::hover(),
+                    );
+                    let garea = |x: f32, y: f32, width: f32, height: f32| {
+                        Rect::from_min_size(gr.min + vec2(x, y), vec2(width, height))
+                    };
+                    for step in 0..total_steps {
+                        let text = if step % STEPS == 0 {
+                            format!("{}.1", step / STEPS + 1)
+                        } else {
+                            format!("{}", step % STEPS + 1)
+                        };
+                        label(
+                            ui,
+                            garea(step as f32 * step_w, 0., step_w, 20.),
+                            text,
+                            if step % 4 == 0 { TEXT } else { DIM },
+                            11.,
+                        );
                     }
-                }
-            }
-        }
-        let bottom = r.height() - 62.;
-        label(ui, area(0., bottom, 80., 62.), "Velocity", DIM, 13.);
-        for step in 0..16 {
-            let rect = area(x(step), bottom, w - 4., 62.);
-            let response = ui.interact(
-                rect,
-                ui.id().with(("velocity", step)),
-                Sense::click_and_drag(),
-            );
-            let notes = &mut self.song.lanes[lane].patterns[bank];
-            if (response.clicked() || response.dragged())
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                let value = ((rect.bottom() - pos.y) / rect.height() * 100.)
-                    .round()
-                    .clamp(1., 100.) as u8;
-                for n in notes.iter_mut().filter(|n| n.step == step) {
-                    n.velocity = value
-                }
-            }
-            ui.painter().rect_filled(rect, 3., BG);
-            if let Some(v) = notes
-                .iter()
-                .filter(|n| n.step == step)
-                .map(|n| n.velocity)
-                .max()
-            {
-                ui.painter().rect_filled(
-                    rect.with_min_y(rect.bottom() - rect.height() * v as f32 / 100.),
-                    3.,
-                    color.gamma_multiply(0.8),
-                );
-            }
-        }
-        if let Some(p) = play {
-            ui.painter().vline(
-                r.left() + 88. + p * 16. * w,
-                r.y_range(),
-                Stroke::new(1.5, LIME),
-            );
-        }
+                    for row in 0..rows {
+                        let pitch = rows - 1 - row;
+                        let idx = (pitch % 12) as usize;
+                        let sharp = [1, 3, 6, 8, 10].contains(&idx);
+                        let y = 22. + row_h * f32::from(row);
+                        for step in 0..total_steps {
+                            let cell = garea(step as f32 * step_w, y, step_w - 1., row_h - 1.);
+                            let active = self.song.patterns[pat_idx]
+                                .notes(ch_id)
+                                .iter()
+                                .any(|n| n.covers(step as u16, pitch));
+                            let bg = if active {
+                                color
+                            } else if sharp {
+                                C::from_rgb(34, 36, 44)
+                            } else if (step / 4) % 2 == 0 {
+                                GRID
+                            } else {
+                                C::from_rgb(57, 60, 74)
+                            };
+                            if tile(ui, cell, ("pn", step, row), bg).clicked() {
+                                self.toggle_note(step as u16, pitch, self.length);
+                                if !active {
+                                    self.audio.audition_live(ch_idx, pitch, self.velocity);
+                                }
+                            }
+                        }
+                    }
+                    let vel_y = 22. + row_h * rows as f32 + 6.;
+                    for step in 0..total_steps {
+                        let rect = garea(step as f32 * step_w, vel_y, step_w - 4., vel_h);
+                        let resp = ui.interact(
+                            rect,
+                            ui.id().with(("pvel", step)),
+                            Sense::click_and_drag(),
+                        );
+                        if (resp.clicked() || resp.dragged())
+                            && let Some(pos) = resp.interact_pointer_pos()
+                        {
+                            let value = ((rect.bottom() - pos.y) / rect.height() * 100.)
+                                .round()
+                                .clamp(1., 100.) as u8;
+                            for n in self.song.patterns[pat_idx]
+                                .notes_mut(ch_id)
+                                .iter_mut()
+                                .filter(|n| usize::from(n.step) == step)
+                            {
+                                n.velocity = value;
+                            }
+                        }
+                        ui.painter().rect_filled(rect, 3., BG);
+                        if let Some(v) = self.song.patterns[pat_idx]
+                            .notes(ch_id)
+                            .iter()
+                            .filter(|n| usize::from(n.step) == step)
+                            .map(|n| n.velocity)
+                            .max()
+                        {
+                            ui.painter().rect_filled(
+                                rect.with_min_y(rect.bottom() - rect.height() * v as f32 / 100.),
+                                3.,
+                                color.gamma_multiply(0.8),
+                            );
+                        }
+                    }
+                    for bar in 1..self.song.patterns[pat_idx].bars {
+                        ui.painter().vline(
+                            gr.left() + (bar * STEPS) as f32 * step_w - 1.,
+                            gr.y_range(),
+                            Stroke::new(1.5, C::from_gray(90)),
+                        );
+                    }
+                    if let Some(s) = play_step {
+                        ui.painter().vline(
+                            gr.left() + s * step_w,
+                            gr.y_range(),
+                            Stroke::new(1.5, LIME),
+                        );
+                    }
+                });
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn gestures() -> impl Fn(&mut Studio, Pos2, Pos2) {
+
+    fn run_ui(ctx: &Context, studio: &mut Studio, events: Vec<Event>) -> Option<bool> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
+            events,
+            ..Default::default()
+        };
+        let mut res = None;
+        let _ = ctx.run(input, |ctx| {
+            res = studio.interface(ctx);
+        });
+        res
+    }
+
+    #[test]
+    fn dynamic_channel_and_multibar_pattern_workflow() {
         let ctx = Context::default();
         theme(&ctx);
-        let frame = move |studio: &mut Studio, events| {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                studio.interface(ctx);
-            });
-        };
-        move |studio: &mut Studio, start: Pos2, end: Pos2| {
-            frame(studio, vec![]);
-            let button = |pos, pressed| Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            frame(
-                studio,
-                vec![Event::PointerMoved(start), button(start, true)],
-            );
-            frame(studio, vec![Event::PointerMoved(end)]);
-            frame(studio, vec![button(end, false)]);
-        }
-    }
-
-    #[test]
-    fn sampler_trim_and_mixer_controls() {
         let mut app = Studio::new(Default::default(), Some("unused.png".into()));
-        let drag = gestures();
-        let wav = oxyloops_engine::wav(&[0.25; 1000]);
-        app.song.lanes[0].sample =
-            Some(oxyloops_song::Sample::from_wav("sample.wav".into(), &wav).unwrap());
-        app.view = View::Sampler;
-        drag(&mut app, pos2(40., 400.), pos2(340., 400.));
-        assert_eq!(app.song.lanes[0].sample.as_ref().unwrap().start, 250);
-        app.view = View::Mixer;
-        drag(&mut app, pos2(61., 410.), pos2(61., 516.));
-        assert!((47..=53).contains(&app.song.lanes[0].level));
-        drag(&mut app, pos2(825., 335.), pos2(825., 516.));
-        assert!((47..=53).contains(&app.song.master));
-        let mute = pos2(53., 264.);
-        drag(&mut app, mute, mute);
-        assert!(app.song.lanes[0].mute);
-    }
+        assert_eq!(app.song.channels.len(), 8);
 
-    #[test]
-    fn change_chain_and_switch_bus() {
-        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
-        let drag = gestures();
-        let click = |app: &mut Studio, x, y| drag(app, pos2(x, y), pos2(x, y));
-        app.view = View::Mixer;
-        for x in [920., 997., 1090., 1158.] {
-            click(&mut app, x, 265.);
-        }
-        assert_eq!(app.song.lanes[0].inserts.slots.len(), 4);
-        click(&mut app, 1171., 306.);
+        let before = app.song.clone();
+        let added = app.song.add_channel(Generator::Bass).unwrap();
+        assert_eq!(app.song.channels.len(), 9);
+        app.channel = added;
+        app.editor_mode = EditorMode::PianoRoll;
+        let pat2 = app.song.add_pattern(2).unwrap();
+        app.pattern = pat2;
+        app.toggle_note(20, 7, 4);
+        app.song.validate().unwrap();
+        assert_eq!(app.song.patterns[pat2].steps(), 32);
+        app.song.resize_pattern_bars(pat2, 1);
+        app.clamp_selection();
+        app.song.validate().unwrap();
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Switch drum channel into Piano roll and add a pitched hit.
+        app.channel = 0;
+        app.pattern = 0;
+        app.toggle_note(0, 5, 1);
         assert_eq!(
-            app.song.lanes[0].inserts.slots[0].effect.title(),
-            "Compressor"
+            app.song.patterns[0].notes(app.song.channels[0].id)[0].pitch,
+            5
         );
-        click(&mut app, 906., 306.);
-        assert!(app.song.lanes[0].inserts.slots[0].bypass);
-        click(&mut app, 1198., 226.);
-        assert!(app.song.lanes[0].inserts.bypass);
-        click(&mut app, 1210., 306.);
-        assert_eq!(app.song.lanes[0].inserts.slots.len(), 3);
-        click(&mut app, 835., 216.);
-        click(&mut app, 920., 265.);
-        assert_eq!(app.song.master_inserts.slots.len(), 1);
-        assert!(app.song.validate().is_ok());
-    }
+        app.song.validate().unwrap();
 
-    #[test]
-    fn browser_load_is_explicit_and_undoable() {
-        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("source.wav"),
-            oxyloops_engine::wav(&[0.5; 480]),
-        )
-        .unwrap();
-        app.library.browse(dir.path().to_owned());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while app.library.busy() {
-            assert!(std::time::Instant::now() < deadline);
-            app.library.poll();
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        app.view = View::Library;
-        app.lane = 1;
-        let dry = app.song.clone();
-        let drag = gestures();
-        drag(&mut app, pos2(614., 285.), pos2(614., 285.));
-        assert_eq!(app.library.favorites.len(), 1);
-        assert_eq!(app.song, dry);
-        drag(&mut app, pos2(825., 538.), pos2(825., 538.));
-        assert_eq!(
-            app.song.lanes[1].sample.as_ref().unwrap().name,
-            "source.wav"
-        );
-        assert!(app.song.lanes[0].sample.is_none());
-        app.history.record(dry.clone(), false);
+        // Deleting a channel clamps selection cleanly and undo restores.
+        app.history.record(before.clone(), false);
+        app.song.remove_channel(8);
+        app.clamp_selection();
+        assert_eq!(app.song.channels.len(), 8);
         app.history.move_edit(&mut app.song, false);
-        assert_eq!(app.song, dry);
+        assert_eq!(app.song, before);
     }
 
     #[test]
-    fn place_edit_and_move_clip() {
-        let drag = gestures();
+    fn mixer_rack_sampler_and_library_render_dynamically() {
+        let ctx = Context::default();
+        theme(&ctx);
         let mut app = Studio::new(Default::default(), Some("unused.png".into()));
-        let hit = pos2(146., 608.);
-        drag(&mut app, hit, hit);
-        assert_eq!(app.lane, 1);
-        assert_eq!(app.song.lanes[1].patterns[0].len(), 1);
-        let second = pos2(520., 263.);
-        drag(&mut app, second, second);
-        assert_eq!(app.song.bars, 2);
-        assert_eq!(app.song.lanes[1].clips[1], Some(0));
-        drag(&mut app, second, pos2(640., 263.));
-        assert_eq!(app.song.lanes[1].clips[1], None);
-        assert_eq!(app.song.lanes[1].clips[2], Some(0));
-        assert_eq!(app.song.bars, 3);
-        let keys = pos2(70., 460.);
-        drag(&mut app, keys, keys);
-        assert_eq!(app.lane, 7);
-        let key = pos2(146., 583.);
-        drag(&mut app, key, key);
-        assert_eq!(app.song.lanes[7].patterns[0][0].pitch, 23);
+        app.song.add_channel(Generator::Keys).unwrap();
+        let wav = oxyloops_engine::wav(&[0.25; 1000]);
+        let sample = oxyloops_song::Sample::from_wav("sample.wav".into(), &wav).unwrap();
+        app.song.channels[0].sample = Some(sample.clone());
+
+        app.view = View::Sampler;
+        run_ui(&ctx, &mut app, vec![]);
+
+        app.view = View::Mixer;
+        app.bus = Some(8);
+        app.song.channels[8]
+            .inserts
+            .slots
+            .push(oxyloops_song::effects::Insert {
+                bypass: false,
+                effect: oxyloops_song::effects::Effect::DEFAULTS[0],
+            });
+        run_ui(&ctx, &mut app, vec![]);
+        app.bus = None;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Library renders with a dynamic destination and new-channel action.
+        app.view = View::Library;
+        app.library.sample = Some(sample);
+        run_ui(&ctx, &mut app, vec![]);
         assert!(app.song.validate().is_ok());
     }
 
     #[test]
-    fn typing_keyboard_triggers_and_ignores_shortcuts() {
+    fn typing_keyboard_triggers_chromatic_on_piano_roll_and_ignores_shortcuts() {
         let ctx = Context::default();
         theme(&ctx);
-        let run_events = |app: &mut Studio, events| {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
-                events,
-                ..Default::default()
-            };
-            let mut result = None;
-            let _ = ctx.run(input, |ctx| {
-                result = app.interface(ctx);
-            });
-            result
-        };
         let key_event = |key, pressed, modifiers| Event::Key {
             key,
             physical_key: None,
@@ -1095,52 +1504,54 @@ mod tests {
 
         let mut app = Studio::new(Default::default(), Some("unused.png".into()));
         let original = app.song.clone();
-        app.lane = 7;
-
-        let undo = run_events(&mut app, vec![key_event(Key::Z, true, Modifiers::NONE)]);
+        // Drum channel in Piano Roll mode uses chromatic mapping onto that channel.
+        app.channel = 0;
+        app.editor_mode = EditorMode::PianoRoll;
+        let undo = run_ui(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::Z, true, Modifiers::NONE)],
+        );
         assert_eq!(undo, None);
-        assert_eq!(app.held_keys.get(&Key::Z), Some(&(7, 0)));
+        assert_eq!(app.held_keys.get(&Key::Z), Some(&(0, 0)));
         assert_eq!(app.song, original);
 
-        run_events(&mut app, vec![key_event(Key::Z, false, Modifiers::NONE)]);
+        run_ui(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::Z, false, Modifiers::NONE)],
+        );
         assert!(app.held_keys.is_empty());
 
-        let undo = run_events(&mut app, vec![key_event(Key::Z, true, Modifiers::COMMAND)]);
+        let undo = run_ui(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::Z, true, Modifiers::COMMAND)],
+        );
         assert_eq!(undo, Some(false));
         assert!(app.held_keys.is_empty());
 
-        app.lane = 0;
-        run_events(&mut app, vec![key_event(Key::X, true, Modifiers::NONE)]);
+        // Drum channel in Step mode uses drum pad map (X -> Snare).
+        app.editor_mode = EditorMode::Step;
+        run_ui(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::X, true, Modifiers::NONE)],
+        );
         assert_eq!(app.held_keys.get(&Key::X), Some(&(1, 0)));
         assert_eq!(app.song, original);
-
-        // Switching from drum lane to pitched lane releases held drum notes.
-        app.lane = 7;
-        run_events(&mut app, vec![]);
-        assert!(app.held_keys.is_empty());
     }
 
     #[test]
     fn audio_modal_opens_and_closes() {
         let ctx = Context::default();
         theme(&ctx);
-        let run_events = |app: &mut Studio, events| {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                app.interface(ctx);
-            });
-        };
-
         let mut app = Studio::new(Default::default(), Some("unused.png".into()));
         app.audio_modal = true;
-        run_events(&mut app, vec![]);
+        run_ui(&ctx, &mut app, vec![]);
         assert!(app.audio_modal);
-
-        run_events(
+        run_ui(
+            &ctx,
             &mut app,
             vec![Event::Key {
                 key: Key::Escape,

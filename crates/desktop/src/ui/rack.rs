@@ -1,19 +1,22 @@
 use super::*;
 use oxyloops_song::{
-    LANES,
+    MASTER_METER,
     effects::{Chain, Effect, Insert, MAX_SLOTS},
 };
 
 impl Studio {
     pub(super) fn rack(&mut self, ui: &mut Ui, height: f32) {
-        let master = self.bus == LANES;
-        let color = if master { LIME } else { COLORS[self.bus] };
-        let title = if master { "Master" } else { NAMES[self.bus] };
-        let chain = if master {
-            &mut self.song.master_inserts
-        } else {
-            &mut self.song.lanes[self.bus].inserts
+        let bus = self.bus;
+        let master = bus.is_none();
+        let (color, title, chain) = match bus {
+            None => (LIME, "Master".to_string(), &mut self.song.master_inserts),
+            Some(i) => {
+                let idx = i.min(self.song.channels.len().saturating_sub(1));
+                let ch = &mut self.song.channels[idx];
+                (COLORS[ch.color % 8], ch.name.clone(), &mut ch.inserts)
+            }
         };
+        let bus_salt = bus.unwrap_or(MASTER_METER);
         Frame::new()
             .fill(BG)
             .corner_radius(7.)
@@ -60,7 +63,7 @@ impl Studio {
                         if master {
                             "Master inserts process the full mix before limiting."
                         } else {
-                            "Lane inserts process the instrument before level, automation and pan."
+                            "Channel inserts process the instrument before level, automation and pan."
                         },
                     );
                     return;
@@ -68,7 +71,7 @@ impl Studio {
                 self.slot = self.slot.min(chain.slots.len() - 1);
                 let list_height = (height - 365.).max(120.);
                 ScrollArea::vertical()
-                    .id_salt(("fx", self.bus))
+                    .id_salt(("fx", bus_salt))
                     .auto_shrink([false, true])
                     .max_height(list_height)
                     .show(ui, |ui| {
@@ -90,7 +93,7 @@ impl Studio {
                             }
                         });
                     });
-                    ui.push_id((self.bus, self.slot), |ui| parameters(ui, &mut slot.effect));
+                    ui.push_id((bus_salt, self.slot), |ui| parameters(ui, &mut slot.effect));
                 }
             });
     }

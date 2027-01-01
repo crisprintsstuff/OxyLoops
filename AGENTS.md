@@ -49,3 +49,12 @@ keep all buffer allocations and drops off the CPAL callback thread using
 wait-free queues/mailboxes. Keep device and buffer choices session-only and out
 of project documents. Measure both offline renders and 256-frame live blocks
 with `render_timing` (dry and `--effects`).
+
+## Dynamic channel rack and patterns
+
+Read RFC 0006 before changing the v5 schema in `crates/song/src/lib.rs` or
+`crates/desktop/src/ui.rs`. Preserve lossless v1–v4 project loading into v5
+JSON. Keep `LiveEngine` voice rebinding keyed by stable `channel.id` so
+reordering or deleting channels never reads stale sample bounds or drops
+buffers on the CPAL callback. Keep Step sequencer and Piano roll usable on
+every channel.

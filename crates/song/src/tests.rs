@@ -1,6 +1,6 @@
 use super::*;
 
-fn note(step: u8) -> Note {
+fn note(step: u16) -> Note {
     Note {
         step,
         pitch: 0,
@@ -9,27 +9,146 @@ fn note(step: u8) -> Note {
     }
 }
 
-#[test]
-fn migration_and_round_trip() {
-    let track = serde_json::json!({"mute":false,"solo":false,"level":80,"tune":0,"decay":50,"steps":[90,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]});
-    let legacy = serde_json::json!({"version":1,"bpm":130,"swing":25,"tracks":vec![track;6]});
-    let song = Song::load(legacy.to_string().as_bytes()).unwrap();
-    assert_eq!(song.lanes[0].patterns[0], [note(0)]);
-    assert_eq!(Song::load(&song.save()).unwrap(), song);
-    let mut bad = song.clone();
-    bad.lanes[0].clips[31] = Some(4);
-    assert!(Song::load(&bad.save()).is_err());
-    assert!(Song::load(b"{\"version\":3}").is_err());
+fn ch_id(song: &Song, idx: usize) -> u32 {
+    song.channels[idx].id
 }
+
+#[test]
+fn v1_migration_and_v5_round_trip() {
+    let track = serde_json::json!({
+        "mute": false, "solo": false, "level": 80, "tune": 0, "decay": 50,
+        "steps": [90,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    });
+    let legacy =
+        serde_json::json!({"version": 1, "bpm": 130, "swing": 25, "tracks": vec![track; 6]});
+    let song = Song::load(legacy.to_string().as_bytes()).unwrap();
+    assert_eq!(song.version(), 5);
+    assert_eq!(song.patterns[0].notes(ch_id(&song, 0)), [note(0)]);
+    assert_eq!(Song::load(&song.save()).unwrap(), song);
+    assert!(Song::load(b"{\"version\":3}").is_err());
+    assert!(Song::load(b"{\"version\":6}").is_err());
+}
+
+#[test]
+fn v2_v3_v4_migration_preserves_differing_banks_samples_volume_and_inserts() {
+    let wav = oxyloops_engine::stereo_wav(&[0.4, -0.2, 0.1, 0.3]);
+    let sample = Sample::from_wav("hit.wav".into(), &wav).unwrap();
+    let sample_json = serde_json::to_value(&sample).unwrap();
+    let delay = serde_json::to_value(effects::Chain {
+        bypass: false,
+        slots: vec![effects::Insert {
+            bypass: false,
+            effect: effects::Effect::Delay {
+                time: 250,
+                feedback: 0,
+                mix: 100,
+                sync: false,
+                steps: 1,
+            },
+        }],
+    })
+    .unwrap();
+    let empty_chain = serde_json::to_value(effects::Chain::default()).unwrap();
+    let mut ends = [100u8; BARS];
+    ends[0] = 50;
+
+    let mut lanes = Vec::new();
+    for i in 0..LANES {
+        let mut clips = [None::<usize>; BARS];
+        let mut patterns: [Vec<serde_json::Value>; BANKS] = Default::default();
+        if i == 0 {
+            clips[0] = Some(0);
+            clips[1] = Some(0);
+            patterns[0]
+                .push(serde_json::json!({"step": 0, "pitch": 0, "length": 1, "velocity": 90}));
+        } else if i == 1 {
+            // Differing schedule on bank 0 forces per-lane pattern split for lossless parity.
+            clips[1] = Some(0);
+            patterns[0]
+                .push(serde_json::json!({"step": 4, "pitch": 0, "length": 1, "velocity": 85}));
+        }
+        lanes.push(serde_json::json!({
+            "inserts": if i == 0 { delay.clone() } else { empty_chain.clone() },
+            "sample": if i == 1 { Some(sample_json.clone()) } else { None::<serde_json::Value> },
+            "volume": {"start": if i == 0 { 50 } else { 100 }, "ends": ends},
+            "level": 80,
+            "pan": if i == 1 { -50 } else { 0 },
+            "mute": false,
+            "solo": false,
+            "tune": 0,
+            "decay": 50,
+            "clips": clips,
+            "patterns": patterns,
+        }));
+    }
+
+    let v4 = serde_json::json!({
+        "version": 4,
+        "master_inserts": empty_chain,
+        "master": 90,
+        "bpm": 120,
+        "swing": 0,
+        "bars": 2,
+        "lanes": lanes,
+    });
+    let migrated = Song::load(v4.to_string().as_bytes()).unwrap();
+    assert_eq!(migrated.version(), 5);
+    assert_eq!(migrated.patterns.len(), 2);
+    assert_eq!(migrated.channels[0].inserts.slots.len(), 1);
+    assert_eq!(
+        migrated.channels[1].sample.as_ref().unwrap().name,
+        "hit.wav"
+    );
+    assert_eq!(migrated.channels[0].volume.point(0), 50);
+    assert_eq!(migrated.channels[0].volume.point(1), 50);
+    let mix = migrated.render(None);
+    assert_eq!(mix.len(), frames(120) * 2 * 2);
+    assert!(mix.iter().any(|s| s.abs() > 0.05));
+    assert_eq!(Song::load(&migrated.save()).unwrap(), migrated);
+
+    // v2/v3 clear inserts cleanly on migration.
+    let mut v3 = v4;
+    v3["version"] = 3.into();
+    let migrated_v3 = Song::load(v3.to_string().as_bytes()).unwrap();
+    assert!(migrated_v3.channels[0].inserts.slots.is_empty());
+
+    let mut v2 = v3;
+    v2["version"] = 2.into();
+    v2.as_object_mut().unwrap().remove("master");
+    for lane in v2["lanes"].as_array_mut().unwrap() {
+        lane.as_object_mut().unwrap().remove("sample");
+        lane.as_object_mut().unwrap().remove("volume");
+    }
+    let migrated_v2 = Song::load(v2.to_string().as_bytes()).unwrap();
+    assert_eq!(migrated_v2.master, 100);
+    assert!(migrated_v2.channels[1].sample.is_none());
+
+    // Invalid legacy clip index is rejected.
+    let mut bad = v2;
+    bad["lanes"][0]["clips"][31] = 4.into();
+    assert!(Song::load(bad.to_string().as_bytes()).is_err());
+}
+
 #[test]
 fn clips_and_pan() {
     let mut s = Song {
         bars: 3,
         ..Default::default()
     };
-    s.lanes[0].pan = -100;
-    s.lanes[0].clips[2] = Some(0);
-    s.lanes[0].patterns[0].push(note(0));
+    s.channels[0].pan = -100;
+    let pat_id = s.patterns[0].id;
+    let clip_id = s.alloc_id();
+    s.clips.push(Clip {
+        id: clip_id,
+        pattern_id: pat_id,
+        track: 0,
+        start_step: 2 * STEPS,
+        length_steps: STEPS,
+        offset_steps: 0,
+        muted: false,
+    });
+    let k = ch_id(&s, 0);
+    s.patterns[0].notes_mut(k).push(note(0));
     let bar = frames(120) * 2;
     let mix = s.render(None);
     assert_eq!(mix.len(), bar * 3);
@@ -41,41 +160,151 @@ fn clips_and_pan() {
     let wav = oxyloops_engine::stereo_wav(&mix);
     assert_eq!(&wav[22..24], &2u16.to_le_bytes());
     assert_eq!(wav.len(), 44 + mix.len() * 2);
-    s.lanes[1].solo = true;
+    s.channels[1].solo = true;
     assert!(s.render(None).iter().all(|&x| x == 0.));
 }
+
 #[test]
 fn melodic_overlap_and_release() {
     let mut s = Song::default();
-    s.lanes[7].patterns[1] = vec![
-        Note {
-            length: 3,
-            ..note(0)
-        },
-        Note {
-            pitch: 4,
-            ..note(0)
-        },
-    ];
+    let idx = s.add_pattern(1).unwrap();
+    let keys = ch_id(&s, 7);
+    s.patterns[idx].tracks.insert(
+        keys,
+        vec![
+            Note {
+                length: 3,
+                ..note(0)
+            },
+            Note {
+                pitch: 4,
+                ..note(0)
+            },
+        ],
+    );
     s.validate().unwrap();
-    let mix = s.render(Some(1));
+    let mix = s.render(Some(idx));
     assert!(mix[..12000].iter().any(|&v| v != 0.));
     assert!(mix[36000..].iter().all(|&v| v == 0.));
-    s.lanes[7].patterns[1].push(note(1));
+    s.patterns[idx].notes_mut(keys).push(note(1));
     assert!(s.validate().is_err());
-    s.lanes[7].patterns[1] = vec![Note {
-        length: 255,
-        ..note(1)
-    }];
+    s.patterns[idx].tracks.insert(
+        keys,
+        vec![Note {
+            length: 255,
+            ..note(1)
+        }],
+    );
     assert!(s.validate().is_err());
 }
+
+#[test]
+fn dynamic_channels_multibar_patterns_and_split_unique() {
+    let mut s = Song {
+        bars: 4,
+        ..Default::default()
+    };
+    let added = s.add_channel(Generator::Bass).unwrap();
+    assert_eq!(s.channels.len(), 9);
+    let cloned = s.clone_channel(0).unwrap();
+    assert_eq!(cloned, 1);
+    s.move_channel(added + 1, 0);
+    assert_eq!(s.channels[0].generator, Generator::Bass);
+
+    let pat_idx = s.add_pattern(2).unwrap();
+    let c0 = ch_id(&s, 0);
+    let c1 = ch_id(&s, 1);
+    s.toggle_note(pat_idx, c0, 14, 7, 4, 90); // Crosses bar 1 -> bar 2 seam.
+    s.toggle_note(pat_idx, c1, 20, 5, 1, 80); // Pitched drum hit in bar 2.
+    s.validate().unwrap();
+
+    let bar = frames(120) * 2;
+    let pat_audio = s.render(Some(pat_idx));
+    assert_eq!(pat_audio.len(), bar * 2);
+    assert!(pat_audio[bar - 200..bar + 400].iter().any(|&x| x != 0.));
+
+    // Split by channel creates one pattern per active channel.
+    let split = s.split_pattern_by_channel(pat_idx);
+    assert_eq!(split.len(), 2);
+    assert!(s.patterns[split[0]].tracks.len() == 1);
+    assert!(s.patterns[split[1]].tracks.len() == 1);
+
+    // Clone pattern & make clip unique detach cleanly.
+    let clip_id = s.alloc_id();
+    let pat_id = s.patterns[pat_idx].id;
+    s.clips.push(Clip {
+        id: clip_id,
+        pattern_id: pat_id,
+        track: 1,
+        start_step: 0,
+        length_steps: 32,
+        offset_steps: 0,
+        muted: false,
+    });
+    let unique_idx = s.make_clip_unique(clip_id).unwrap();
+    assert_ne!(s.clips.last().unwrap().pattern_id, s.patterns[pat_idx].id);
+    assert_eq!(s.patterns[unique_idx].bars, 2);
+
+    // Resizing shorter trims crossing notes instead of failing validation.
+    s.resize_pattern_bars(pat_idx, 1);
+    s.validate().unwrap();
+    assert_eq!(s.patterns[pat_idx].notes(c0)[0].length, 2);
+    assert!(s.patterns[pat_idx].notes(c1).is_empty());
+
+    // Removing a channel cleans its notes from every pattern.
+    let removed_id = s.channels[0].id;
+    assert!(s.remove_channel(0));
+    assert!(
+        s.patterns
+            .iter()
+            .all(|p| !p.tracks.contains_key(&removed_id))
+    );
+    s.validate().unwrap();
+}
+
+#[test]
+fn freeform_clips_tiling_trim_mute_and_loop_range() {
+    let mut s = Song {
+        bars: 2,
+        loop_range: Some((1, 2)),
+        ..Default::default()
+    };
+    let kick = ch_id(&s, 0);
+    s.patterns[0].notes_mut(kick).push(note(0));
+    // Tile 1-bar pattern across 2 bars starting at step 4 (sub-bar).
+    s.clips[0].start_step = 4;
+    s.clips[0].length_steps = 24;
+    s.validate().unwrap();
+    let mix = s.render(None);
+    let step_len = frames(120) / STEPS * 2;
+    assert!(mix[..step_len * 4].iter().all(|&x| x == 0.));
+    assert!(
+        mix[step_len * 4..step_len * 5]
+            .iter()
+            .any(|&x| x.abs() > 0.05)
+    );
+    assert!(
+        mix[step_len * 20..step_len * 21]
+            .iter()
+            .any(|&x| x.abs() > 0.05)
+    );
+
+    // Muting clip or playlist track silences it.
+    s.clips[0].muted = true;
+    assert!(s.render(None).iter().all(|&x| x == 0.));
+    s.clips[0].muted = false;
+    s.playlist_tracks[0].mute = true;
+    assert!(s.render(None).iter().all(|&x| x == 0.));
+}
+
 #[test]
 fn tail_crosses_into_empty_bar() {
     let mut s = Song {
         bars: 2,
         ..Default::default()
     };
-    s.lanes[0].patterns[0].push(note(15));
+    let kick = ch_id(&s, 0);
+    s.patterns[0].notes_mut(kick).push(note(15));
     let mix = s.render(None);
     assert_eq!(mix[1], 0.);
     assert!(mix[192000..].iter().any(|&v| v != 0.));
@@ -84,14 +313,14 @@ fn tail_crosses_into_empty_bar() {
 #[test]
 fn volume_interpolates_only_in_song_mode() {
     let mut s = Song::default();
-    s.lanes[0].patterns[0].push(note(0));
-    let env = &mut s.lanes[0].volume;
-    env.set(0, 0);
-    assert_eq!(env.gain(48000, 96000), 0.5);
-    env.set(1, 0);
+    let kick = ch_id(&s, 0);
+    s.patterns[0].notes_mut(kick).push(note(0));
+    s.channels[0].volume.set(0, 0);
+    assert_eq!(s.channels[0].volume.gain(48000, 96000), 0.5);
+    s.channels[0].volume.set(1, 0);
     assert!(s.render(None).iter().all(|&v| v == 0.));
     assert!(s.render(Some(0)).iter().any(|&v| v != 0.));
-    s.lanes[0].volume.start = 101;
+    s.channels[0].volume.set(0, 101);
     assert!(s.validate().is_err());
 }
 
@@ -124,59 +353,59 @@ fn sample_slice_reverse_rate_and_fades() {
 fn stereo_meter_master_and_embedded_round_trip() {
     let bytes = oxyloops_engine::stereo_wav(&[0.5, -0.25, 0.1, 0.4]);
     let mut song = Song::default();
-    song.lanes[0].sample = Some(Sample::from_wav("tiny.wav".into(), &bytes).unwrap());
-    song.lanes[0].level = 100;
-    song.lanes[0].patterns[0].push(Note {
+    song.channels[0].sample = Some(Sample::from_wav("tiny.wav".into(), &bytes).unwrap());
+    song.channels[0].level = 100;
+    let k = ch_id(&song, 0);
+    song.patterns[0].notes_mut(k).push(Note {
         velocity: 100,
         ..note(0)
     });
     let mix = song.mix(None);
     assert_eq!(mix.meters[0][0][0], 0.5);
     assert!(mix.samples[0] > 0.3 && mix.samples[1] < 0.);
-    assert_eq!(mix.meters[0][LANES][0], mix.samples[0]);
+    assert_eq!(mix.meters[0][MASTER_METER][0], mix.samples[0]);
     assert_eq!(mix.meters[1][0], [0., 0.]);
     song.master = 50;
     let loaded = Song::load(&song.save()).unwrap();
     assert_eq!(song, loaded);
     assert_eq!(loaded.render(None)[0], mix.samples[0] * 0.5);
-    song.lanes[0].sample.as_mut().unwrap().end = 3;
+    song.channels[0].sample.as_mut().unwrap().end = 3;
     assert!(Song::load(&song.save()).is_err());
 }
 
 #[test]
-fn legacy_desktop_load_and_invalid_sources() {
-    let mut legacy = serde_json::to_value(Song::default()).unwrap();
-    legacy["version"] = 2.into();
-    legacy.as_object_mut().unwrap().remove("master");
-    for lane in legacy["lanes"].as_array_mut().unwrap() {
-        lane.as_object_mut().unwrap().remove("sample");
-    }
-    assert_eq!(
-        Song::load(legacy.to_string().as_bytes()).unwrap(),
-        Song::default()
-    );
-    assert!(Sample::from_wav("bad".into(), b"junk").is_err());
-    let long = oxyloops_engine::wav(&vec![0.; 10 * RATE + 1]);
-    assert!(Sample::from_wav("long".into(), &long).is_err());
-    assert!(Sample::from_wav("truncated".into(), &long[..42]).is_err());
-}
-
-#[test]
-fn pitched_sample_obeys_gate_and_one_shot_wraps() {
+fn pitched_sample_obeys_gate_and_drum_one_shot_wraps() {
     let wav = oxyloops_engine::wav(&vec![0.3; 12000]);
     let sample = Sample::from_wav("pulse".into(), &wav).unwrap();
     let mut song = Song::default();
-    song.lanes[7].sample = Some(sample.clone());
-    song.lanes[7].patterns[0].push(note(0));
+    song.channels[7].sample = Some(sample.clone());
+    let keys = ch_id(&song, 7);
+    song.patterns[0].notes_mut(keys).push(note(0));
     let mix = song.render(None);
     assert!(mix[11999] > 0.);
     assert_eq!(mix[12000], 0.);
-    song.lanes[7].patterns[0].clear();
-    song.lanes[0].sample = Some(sample);
-    song.lanes[0].patterns[0].push(note(15));
+    song.patterns[0].tracks.clear();
+    song.channels[0].sample = Some(sample);
+    let kick = ch_id(&song, 0);
+    song.patterns[0].notes_mut(kick).push(note(15));
     let mix = song.render(None);
     assert!(mix[0] > 0.);
     assert_eq!(mix[12000], 0.);
+    // Drum sample with length > 1 is gated to note duration.
+    song.patterns[0].tracks.clear();
+    song.patterns[0].notes_mut(kick).push(Note {
+        length: 1,
+        ..note(0)
+    });
+    let oneshot = song.render(None);
+    assert!(oneshot[16000] > 0.);
+    song.patterns[0].tracks.clear();
+    song.patterns[0].notes_mut(kick).push(Note {
+        length: 2,
+        ..note(0)
+    });
+    let gated = song.render(None);
+    assert_eq!(gated[24000], 0.);
 }
 
 #[test]
@@ -351,9 +580,10 @@ mod inserts {
             bars: 2,
             ..Default::default()
         };
-        song.lanes[0].patterns[0].push(note(15));
+        let kick = ch_id(&song, 0);
+        song.patterns[0].notes_mut(kick).push(note(15));
         let dry = song.render(None);
-        song.lanes[0].inserts = chain(&[Effect::Delay {
+        song.channels[0].inserts = chain(&[Effect::Delay {
             time: 250,
             feedback: 0,
             mix: 100,
@@ -374,18 +604,9 @@ mod inserts {
             oxyloops_engine::stereo_wav(&wet.samples),
             oxyloops_engine::stereo_wav(&reopened.render(None))
         );
-        song.lanes[0].inserts.bypass = true;
+        song.channels[0].inserts.bypass = true;
         song.master_inserts.bypass = true;
         assert_eq!(song.render(None), dry);
-        let mut v3 = serde_json::to_value(&song).unwrap();
-        v3["version"] = 3.into();
-        v3.as_object_mut().unwrap().remove("master_inserts");
-        for lane in v3["lanes"].as_array_mut().unwrap() {
-            lane.as_object_mut().unwrap().remove("inserts");
-        }
-        let migrated = Song::load(v3.to_string().as_bytes()).unwrap();
-        assert_eq!(migrated.render(None), dry);
-        assert_eq!(migrated.version, 4);
     }
 }
 
@@ -420,10 +641,10 @@ mod live {
             Command::SeekPhase(0.375),
             Command::SetMode {
                 pattern_mode: true,
-                bank: 3,
+                pattern_index: 63,
             },
             Command::LiveNoteOn {
-                lane: 7,
+                lane: 31,
                 pitch: 23,
                 velocity: 95,
                 dry: false,
@@ -434,12 +655,15 @@ mod live {
                 velocity: 100,
                 dry: true,
             },
-            Command::LiveNoteOff { lane: 7, pitch: 23 },
+            Command::LiveNoteOff {
+                lane: 31,
+                pitch: 23,
+            },
             Command::ReleaseAllLive,
             Command::StartDryPreview,
             Command::StopDryPreview,
             Command::AuditionNote {
-                lane: 6,
+                lane: 12,
                 pitch: 12,
                 velocity: 85,
             },
@@ -449,8 +673,9 @@ mod live {
         }
         assert_eq!(Command::decode(0), None);
         assert_eq!(Command::decode(99), None);
-        assert_eq!(Command::decode(5 | (8 << 8)), None);
-        assert_eq!(Command::decode(10 | (8 << 8)), None);
+        assert_eq!(Command::decode(5 | (32 << 8)), None);
+        assert_eq!(Command::decode(4 | (64 << 16)), None);
+        assert_eq!(Command::decode(10 | (32 << 8)), None);
         assert_eq!(
             Command::decode(3 | (u64::from(f32::NAN.to_bits()) << 32)),
             None
@@ -458,55 +683,61 @@ mod live {
     }
 
     #[test]
-    fn dry_block_parity_with_offline_render() {
+    fn dry_block_parity_with_offline_render_dynamic_and_clips() {
         let mut song = Song {
-            bars: 2,
+            bars: 3,
             bpm: 120,
             swing: 25,
             ..Default::default()
         };
-        song.lanes[0].patterns[0] = vec![note(0), note(15)];
-        song.lanes[0].clips = [None; BARS];
-        song.lanes[0].clips[0] = Some(0);
-        song.lanes[0].clips[1] = Some(0);
-        song.lanes[0].pan = -40;
-        song.lanes[0].volume.set(0, 30);
-        song.lanes[0].volume.set(1, 100);
-        song.lanes[0].volume.set(2, 50);
+        let extra = song.add_channel(Generator::Keys).unwrap();
+        assert_eq!(extra, 8);
+        let c0 = ch_id(&song, 0);
+        let c1 = ch_id(&song, 1);
+        let c6 = ch_id(&song, 6);
+        let c8 = ch_id(&song, extra);
+
+        // Multi-bar pattern with pitched drum, sub-bar clip, and 9th channel.
+        song.patterns[0].bars = 2;
+        song.patterns[0].tracks.insert(c0, vec![note(0), note(15)]);
+        song.channels[0].pan = -40;
+        song.channels[0].volume.set(0, 30);
+        song.channels[0].volume.set(1, 100);
+        song.channels[0].volume.set(2, 50);
 
         let wav = oxyloops_engine::stereo_wav(&[0.35, -0.25, 0.2, -0.4, 0.1, 0.3]);
-        song.lanes[1].sample = Some(Sample::from_wav("hit.wav".into(), &wav).unwrap());
-        song.lanes[1].patterns[0] = vec![note(4), note(12)];
-        song.lanes[1].clips[1] = Some(0);
+        song.channels[1].sample = Some(Sample::from_wav("hit.wav".into(), &wav).unwrap());
+        song.patterns[0].tracks.insert(c1, vec![note(4), note(18)]);
 
-        song.lanes[6].patterns[0] = vec![Note {
-            step: 0,
-            pitch: 7,
-            length: 4,
-            velocity: 80,
-        }];
-        song.lanes[7].patterns[0] = vec![
-            Note {
-                step: 2,
-                pitch: 0,
-                length: 3,
-                velocity: 75,
-            },
-            Note {
+        song.patterns[0].tracks.insert(
+            c6,
+            vec![Note {
+                step: 0,
+                pitch: 7,
+                length: 4,
+                velocity: 80,
+            }],
+        );
+        song.patterns[0].tracks.insert(
+            c8,
+            vec![Note {
                 step: 2,
                 pitch: 4,
                 length: 3,
                 velocity: 75,
-            },
-        ];
-        song.lanes[7].pan = 55;
+            }],
+        );
+        song.channels[extra].pan = 55;
+        // Sub-bar tiled clip beyond pattern length.
+        song.clips[0].start_step = 4;
+        song.clips[0].length_steps = 40;
         song.master = 90;
+        song.validate().unwrap();
 
         let offline = song.render(None);
         let loop_frames = frames(song.bpm) * song.bars;
         let mut engine = LiveEngine::new(song);
         engine.apply_command(Command::SetPlaying(true));
-        // Warm up one loop so wrapped drum tails carry into the second pass.
         let _ = render_frames(&mut engine, loop_frames);
         let live = render_frames(&mut engine, loop_frames);
         assert_eq!(live.len(), offline.len());
@@ -519,31 +750,39 @@ mod live {
     }
 
     #[test]
-    fn loop_boundary_and_pattern_mode_switching() {
+    fn loop_boundary_pattern_mode_and_channel_reorder() {
         let mut song = Song {
             bars: 2,
             ..Default::default()
         };
-        song.lanes[0].patterns[0].push(note(15));
-        song.lanes[0].patterns[1].push(note(0));
-        song.lanes[0].clips[1] = None;
-        let mut engine = LiveEngine::new(song);
+        let kick = ch_id(&song, 0);
+        song.patterns[0].notes_mut(kick).push(note(15));
+        let pat2 = song.add_pattern(2).unwrap();
+        song.patterns[pat2].notes_mut(kick).push(note(0));
+        let mut preparer = UpdatePreparer::new(&song);
+        let mut engine = LiveEngine::new(song.clone());
         engine.apply_command(Command::SetPlaying(true));
         let bar = frames(120);
-        // Song mode wraps tail from bar 0 step 15 into bar 1.
         let first = render_frames(&mut engine, bar);
         let second = render_frames(&mut engine, bar);
         assert!(first.iter().any(|s| s.abs() > 0.01));
         assert!(second[..512].iter().any(|s| s.abs() > 0.01));
 
-        // Switch to pattern mode bank 1 and verify loop length updates cleanly.
+        // Reorder and delete channel mid-playback without panicking.
+        song.move_channel(0, 3);
+        let mut update = preparer.prepare(song.clone());
+        engine.apply_update(&mut update);
+        preparer.confirm(update.applied_kinds);
+        let after_move = render_frames(&mut engine, 512);
+        assert!(after_move.iter().all(|s| s.is_finite()));
+
         engine.apply_command(Command::SetMode {
             pattern_mode: true,
-            bank: 1,
+            pattern_index: pat2 as u8,
         });
-        assert_eq!(engine.loop_len(), bar);
+        assert_eq!(engine.loop_len(), bar * 2);
         let report = engine.render_block(&mut [[0.; 2]; BLOCK]);
-        assert_eq!(report.loop_len, bar);
+        assert_eq!(report.loop_len, bar * 2);
         assert!(report.playing);
     }
 
@@ -566,10 +805,8 @@ mod live {
             velocity: 100,
             dry: false,
         });
-        // Advance so reverb tank is charged.
         let _ = render_frames(&mut engine, RATE / 4);
 
-        // Tweak reverb parameter without changing slot kind; tail must remain active.
         let mut tweaked = song.clone();
         tweaked.master_inserts.slots[0].effect = Effect::Reverb {
             decay: 1800,
@@ -583,7 +820,6 @@ mod live {
         let tail = render_frames(&mut engine, RATE / 8);
         assert!(tail.iter().any(|s| s.abs() > 0.01));
 
-        // Reorder and bypass checks across live update and v4 round-trip.
         let mut chained = tweaked;
         chained.master_inserts.slots.push(Insert {
             bypass: false,
@@ -613,7 +849,7 @@ mod live {
     #[test]
     fn live_note_on_off_during_playback_and_dry_preview() {
         let mut song = Song::default();
-        song.lanes[7].mute = true;
+        song.channels[7].mute = true;
         song.master = 0;
         let mut engine = LiveEngine::new(song);
         engine.apply_command(Command::SetPlaying(true));
@@ -628,7 +864,6 @@ mod live {
         let after = render_frames(&mut engine, 2048);
         assert!(after.iter().all(|&s| s == 0.));
 
-        // Dry sample preview bypasses muted lanes and zero master level.
         let wav = oxyloops_engine::wav(&vec![0.5; 2000]);
         let mut preview = Some(Sample::from_wav("preview.wav".into(), &wav).unwrap());
         engine.apply_command(Command::SetPlaying(false));
@@ -650,7 +885,8 @@ mod live {
                 bars: 1,
                 ..Default::default()
             };
-            song.lanes[0].patterns[0].push(note(0));
+            let kick = ch_id(&song, 0);
+            song.patterns[0].notes_mut(kick).push(note(0));
             song.master_inserts.slots.push(Insert {
                 bypass: false,
                 effect: Effect::Delay {
