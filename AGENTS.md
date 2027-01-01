@@ -61,3 +61,14 @@ every channel. Keep freeform playlist clip operations clamped with
 `clamp_loop_range` and phase-preserving `trim_clip_left_from` /
 `split_clip_by_channel`, and keep docked sample browser folder paths, zoom,
 snap and selection strictly session-only (outside project JSON).
+
+## Instrument DSP and v6 projects
+
+Read RFC 0007 before changing `crates/song/src/synth.rs`, v6 note timing or
+the **Instrument** view (`crates/desktop/src/ui/sampler.rs`, `ui/synth.rs`).
+Preserve lossless v1–v5 migration into version 6 JSON (`192` ticks/bar, MIDI
+pitches `0..=127`, per-note `pan` and `slide`). Emit choke events only from
+audible non-slide triggers, keep DAHDSR and 3-Osc Synth voice DSP shared via
+`build_voice_kind` / `step_voice` between `LiveEngine` and
+`render_channel_offline` for parity, and keep the CPAL callback
+allocation-free. Benchmark `render_timing` dry, `--effects` and `--synth`.

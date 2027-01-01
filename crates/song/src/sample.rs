@@ -156,23 +156,33 @@ impl Sample {
     pub fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.source.0, &other.source.0)
     }
+    pub fn speed_for(&self, semitones: f32) -> f64 {
+        self.rate as f64 / RATE as f64 * 2f64.powf(f64::from(semitones) / 12.)
+    }
     pub fn resampled_len(&self, semitones: i32, limit: usize) -> (f64, usize) {
-        let speed = self.rate as f64 / RATE as f64 * 2f64.powf(f64::from(semitones) / 12.);
+        let speed = self.speed_for(semitones as f32);
         let width = self.end - self.start;
         let frames = limit.min((width as f64 / speed).ceil() as usize);
         (speed, frames)
     }
-    pub fn frame_at(&self, frame: usize, total: usize, speed: f64) -> [f32; 2] {
+    pub fn sample_at_pos(&self, pos: f64) -> [f32; 2] {
         let width = self.end - self.start;
         let channels = self.channels as usize;
-        let read = |pos: usize, ch: usize| {
+        let read = |p: usize, ch: usize| {
             let index = if self.reverse {
-                self.end - 1 - pos
+                self.end - 1 - p
             } else {
-                self.start + pos
+                self.start + p
             };
             f32::from(self.source.0.pcm[index * channels + ch.min(channels - 1)]) / 32768.
         };
+        let pos = pos.max(0.);
+        let a = (pos as usize).min(width - 1);
+        let b = (a + 1).min(width - 1);
+        let t = pos.fract() as f32;
+        std::array::from_fn(|ch| read(a, ch) * (1. - t) + read(b, ch) * t)
+    }
+    pub fn frame_at_pos(&self, pos: f64, frame: usize, total: usize) -> [f32; 2] {
         let fade = |f: usize, ms: u16| {
             if ms == 0 {
                 1.
@@ -180,12 +190,12 @@ impl Sample {
                 (f as f32 / (f32::from(ms) * 48.)).min(1.)
             }
         };
-        let pos = frame as f64 * speed;
-        let a = (pos as usize).min(width - 1);
-        let b = (a + 1).min(width - 1);
-        let t = pos.fract() as f32;
-        let gain = fade(frame, self.fade_in) * fade(total - frame - 1, self.fade_out);
-        std::array::from_fn(|ch| gain * (read(a, ch) * (1. - t) + read(b, ch) * t))
+        let gain = fade(frame, self.fade_in) * fade(total.saturating_sub(frame + 1), self.fade_out);
+        let raw = self.sample_at_pos(pos);
+        [gain * raw[0], gain * raw[1]]
+    }
+    pub fn frame_at(&self, frame: usize, total: usize, speed: f64) -> [f32; 2] {
+        self.frame_at_pos(frame as f64 * speed, frame, total)
     }
     pub fn play(&self, semitones: i32, limit: usize) -> Vec<[f32; 2]> {
         let (speed, frames) = self.resampled_len(semitones, limit);

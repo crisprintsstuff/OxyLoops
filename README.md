@@ -52,21 +52,23 @@ has been exercised so far.
    matching zoom and scroll. Drag near a bar boundary to set a percentage of
    the channel level. The line interpolates between points.
 5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save as** creates a new
-   version 5 JSON file. **Open** reads v1 browser and v2–v4 desktop files. The
-   browser only reads version 1. Use a fresh filename for each save or export.
-   There is no autosave. **Export song WAV** renders all active bars as
-   48 kHz 16-bit stereo, even while auditioning a pattern.
+   version 6 JSON file (`192` ticks/bar, MIDI `0..=127`, per-note pan/slide,
+   choke groups, DAHDSR envelopes and 3-Osc Synth patches). **Open** reads v1
+   browser and v2–v5 desktop files. The browser only reads version 1. Use a
+   fresh filename for each save or export. There is no autosave. **Export song
+   WAV** renders all active bars as 48 kHz 16-bit stereo, even while auditioning
+   a pattern.
 
 ## Sample library
 
 Click **Browser** (or press **F8**) to toggle the docked left sample browser
-sidebar alongside **Arrange**, **Sampler** and **Mixer** (launch directly with
-`cargo run --release -- --browser /path/to/samples`), or switch to full-screen
-**Library** (`--library /path/to/samples`). Choose a folder or drop one onto
-the window. OxyLoops searches the folder and its subfolders for WAV files. The
-scan skips nested symbolic links and stops after 50,000 directory entries. Use
-**Refresh** / **Reload** after adding files, or choose a smaller folder if the
-browser reports a scan limit.
+sidebar alongside **Arrange**, **Instrument** and **Mixer** (launch directly
+with `cargo run --release -- --browser /path/to/samples`), or switch to
+full-screen **Library** (`--library /path/to/samples`). Choose a folder or drop
+one onto the window. OxyLoops searches the folder and its subfolders for WAV
+files. The scan skips nested symbolic links and stops after 50,000 directory
+entries. Use **Refresh** / **Reload** after adding files, or choose a smaller
+folder if the browser reports a scan limit.
 
 - Search by filename or folder. Star a file to include it in **Favorites**.
   Folder choice and favorites last for the current session.
@@ -79,14 +81,20 @@ browser reports a scan limit.
   Previews bypass all mixer processing and leave the project unchanged.
 - Choose **Destination**, then **Load into** to replace that channel's
   source, or click **New channel** to append a new sampler channel. Both open
-  the sampler and support undo. A WAV that fails decoding cannot be loaded.
+  **Instrument** and support undo. A WAV that fails decoding cannot be loaded.
 
-## Sampler
+## Instrument (Sampler, DAHDSR, Choke groups & 3-Osc Synth)
 
-Select a channel in **Sampler**, then drop a WAV onto the window or choose
-**Import WAV**. A dot marks each channel that has a recording. The new voice
-uses that channel's notes across all patterns. In **Arrange**, click
-**Edit WAV** on a sampled channel to return to its controls.
+Open **Instrument** (CLI `--sampler` or `--synth`) to shape any channel. A dot
+(`•`) marks sampled channels and a tilde (`~`) marks **3-Osc Synth** channels.
+Every channel includes a **Choke group** bar (`Cut` / `Cut by` `0..=16`,
+`0 = Off`, **Cut self** and **Clear**) that fades cut voices over 4 ms.
+
+### Sampler and DAHDSR envelope
+
+Select a channel in **Instrument**, then drop a WAV onto the window or choose
+**Import WAV**. The new voice uses that channel's notes across all patterns. In
+**Arrange**, click **Edit WAV** on a sampled channel to return to its controls.
 
 - Drag near either waveform boundary or type source frame numbers. The In
   frame is included and the Out frame is excluded. The overview combines
@@ -95,14 +103,30 @@ uses that channel's notes across all patterns. In **Arrange**, click
   also changes speed. Stop transport to **Audition region** independently
   of the mixer. **Reset region** clears trim, reverse and fades. **Restore
   synth** removes the imported sound from that channel.
-- Drum channels play 1-step hits as one-shots and gate longer piano-roll notes.
-  Bass and Keys pitch the sample up from the lowest key and cut playback at the
-  end of each note.
+- Toggle **Enable envelope** in the **DAHDSR Amplitude Envelope** card to shape
+  Delay, Attack, Hold, Decay, Sustain and Release on any sampled channel. When
+  disabled, drum channels keep playing 1-step hits as one-shots and longer
+  piano-roll notes gate playback. Pitched samples root at **C4** (MIDI 60).
 - Use mono or stereo WAV up to 10 seconds and 12 MiB, at 8–96 kHz. Supported
   inputs are PCM 8/16/24/32-bit and 32-bit float. Imported audio is stored at
   the source rate in 16-bit PCM. The source file stays unchanged.
 
-**Before sharing a project**, remember that version 5 embeds the entire
+### 3-Osc Synth
+
+Add a **3-Osc Synth** channel from **+ Channel** (or launch directly with
+`cargo run --release -- --synth`) and click **Edit synth** in **Arrange** or
+open **Instrument**.
+
+- Three PolyBLEP-based oscillators (`Sine`, `Triangle`, `Saw`, `Square`,
+  `Noise`) with **Coarse** (`-24..=24 st`), **Fine** (`-50..=50 ct`), **Level**
+  and stereo **Pan**.
+- Linear trapezoidal 2-pole **Filter** (`Off`, `Low-pass`, `Band-pass`,
+  `High-pass`) with cutoff, resonance, bipolar envelope amount and ADSR filter
+  envelope, plus an always-active **Amp DAHDSR** envelope and curve display.
+- Starter presets: **Init Saw**, **Sub Bass**, **Warm Pad** and **Pluck Lead**.
+  Click **Audition C4** to hear the patch live.
+
+**Before sharing a project**, remember that version 6 embeds the entire
 recording, including audio outside the trimmed region. You can move the
 original WAV after saving. Projects are limited to 48 MiB.
 
@@ -194,4 +218,5 @@ no network requests. Only the source is tracked.
 
 See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arranger.md), [sampler and mixer](docs/rfcs/0003-sampler-mixer.md),
 [library and effects](docs/rfcs/0004-library-effects.md), [real-time engine](docs/rfcs/0005-realtime-engine.md),
-[dynamic rack and playlist](docs/rfcs/0006-dynamic-rack-playlist.md) and [contribution guide](CONTRIBUTING.md).
+[dynamic rack and playlist](docs/rfcs/0006-dynamic-rack-playlist.md),
+[instruments and v6 projects](docs/rfcs/0007-piano-roll-sampler-synth.md) and [contribution guide](CONTRIBUTING.md).

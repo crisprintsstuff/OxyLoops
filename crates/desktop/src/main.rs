@@ -305,8 +305,10 @@ impl Studio {
         let Some(ch_id) = self.song.channels.get(self.channel).map(|c| c.id) else {
             return;
         };
+        let tick = u32::from(step) * oxyloops_song::TICKS_PER_STEP as u32;
+        let len = u32::from(length.max(1)) * oxyloops_song::TICKS_PER_STEP as u32;
         self.song
-            .toggle_note(self.pattern, ch_id, step, pitch, length, self.velocity);
+            .toggle_note(self.pattern, ch_id, tick, pitch, len, self.velocity);
     }
     fn capture(&mut self, ctx: &egui::Context) {
         if (self.view == View::Library || self.browser_open) && self.library.busy() {
@@ -400,6 +402,7 @@ fn main() -> eframe::Result<()> {
     let mut library = None;
     let mut browser_open = false;
     let mut audio_modal = false;
+    let mut synth_mode = false;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
         if arg == "--library" {
@@ -417,6 +420,9 @@ fn main() -> eframe::Result<()> {
             view = View::Mixer
         } else if arg == "--sampler" {
             view = View::Sampler
+        } else if arg == "--synth" {
+            synth_mode = true;
+            view = View::Sampler;
         } else if arg == "--audio" {
             audio_modal = true
         } else if arg == "--screenshot" {
@@ -443,6 +449,22 @@ fn main() -> eframe::Result<()> {
             studio.view = view;
             studio.browser_open = browser_open;
             studio.audio_modal = audio_modal;
+            if synth_mode {
+                let target = studio
+                    .song
+                    .channels
+                    .iter()
+                    .position(|c| {
+                        c.sample.is_none() && c.generator == oxyloops_song::Generator::Synth
+                    })
+                    .or_else(|| studio.song.add_channel(oxyloops_song::Generator::Synth));
+                if let Some(idx) = target {
+                    studio.channel = idx;
+                    studio.bus = Some(idx);
+                    studio.saved = studio.song.clone();
+                    studio.refresh();
+                }
+            }
             if let Some(folder) = library {
                 studio.library.browse(folder)
             }
@@ -486,7 +508,10 @@ mod tests {
         std::fs::rename(&path, dir.path().join("moved.wav")).unwrap();
         let restored = open(&project).unwrap();
         assert_eq!(song, restored);
-        assert_eq!(restored.preview(1, 0), [[0.5, 0.5], [-0.5, -0.5]]);
+        assert_eq!(
+            restored.preview(1, oxyloops_song::ROOT_PITCH),
+            [[0.5, 0.5], [-0.5, -0.5]]
+        );
     }
     #[test]
     fn protect_existing_file() {

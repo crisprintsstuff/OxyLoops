@@ -44,18 +44,21 @@ Capture mode disables audio device initialization. With a configured output,
 `cargo test -p oxyloops-desktop device_smoke_test -- --ignored` verifies
 callback progress with a silent buffer. Physical listening tests are separate.
 
-To inspect the sampler or mixer, add `--sampler` or `--mixer` to the native
-screenshot command. A project JSON can be passed before either option.
-Use a synthetic source for visuals. Check that projects still play after
-the source WAV moves and that newly introduced DSP matches the meter tests.
+To inspect the instrument/sampler or mixer, add `--sampler`, `--synth` or
+`--mixer` to the native screenshot command. A project JSON can be passed before
+any option. Use a synthetic source for visuals. Check that projects still play
+after the source WAV moves and that newly introduced DSP matches the meter
+tests.
 
 For the library view, use `--library /path/to/test-folder --screenshot target/library.png`.
 For the docked browser sidebar, use `--browser /path/to/test-folder --screenshot target/browser.png`.
 Use synthetic WAV files and inspect the output for private path information.
 For the audio settings modal, use `--audio --screenshot target/audio.png`.
-For a mixer comparison, run the benchmark above, then repeat with
-`cargo run --release -p oxyloops-song --example render_timing -- --effects`.
-This enables all four processors on the master and also measures 1,000 live
+For a mixer or synth comparison, run the dry benchmark above, then repeat with
+`cargo run --release -p oxyloops-song --example render_timing -- --effects`
+and `cargo run --release -p oxyloops-song --example render_timing -- --synth`.
+`--effects` enables all four processors on the master and `--synth` swaps the
+melodic starter slots to the 3-Osc Synth; all modes also measure 1,000 live
 256-frame blocks (~5.33 s of audio) against the 5,333 µs block budget. Report
 the measured project length and distinguish render time and callback DSP load
 from device latency.

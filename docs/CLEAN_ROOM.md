@@ -94,3 +94,26 @@ schema change and no new dependencies). Song helpers handle loop clamping,
 phase-preserving left-edge trimming and audio-identical `split_clip_by_channel`.
 Tests cover loop clamping, clip trim/resize, split audio parity, UI controls
 and session-only browser path isolation.
+
+## Choke groups, DAHDSR envelopes, 3-Osc Synth and v6 projects
+
+RFC 0007 part 1 upgrades projects to version 6 JSON (`192` ticks/bar, MIDI
+pitches `0..=127`, per-note `pan` and `slide`, lossless v1–v5 migration), adds
+per-channel choke groups (`cut` / `cut_by` `0..=16` with 4 ms linear fade), a
+zero-allocation DAHDSR envelope state machine (`crates/song/src/synth.rs`), and
+a clean-room 3-oscillator subtractive synthesizer (`Generator::Synth`) with four
+original presets (`Init Saw`, `Sub Bass`, `Warm Pad`, `Pluck Lead`).
+
+- Saw and Square anti-aliasing uses PolyBLEP polynomial corrections informed by
+  Välimäki & Huovilainen (2007), *Oscillator and Filter Algorithms for Virtual
+  Analog Synthesis*, Computer Music Journal 31(3), 19–33.
+- The 2-pole filter (`LowPass`, `BandPass`, `HighPass`) uses linear trapezoidal
+  integration informed by Andrew Simper (2013), *Linear Trapezoidal Integrated
+  State Variable Filter*, Cytomic.
+- Both live 256-frame blocks and stateful offline channel renders share
+  `build_voice_kind` and `step_voice` in `crates/song/src/realtime.rs`.
+- All controls, envelope curve plots and mini waveform icons were built directly
+  with egui primitives. No new dependencies, third-party presets, external synth
+  code or recordings were added. Tests cover v5 migration and v6 round trips,
+  audible-only choke groups, DAHDSR shaping, synth presets and filter modes,
+  slides/triplets/per-note pan, live-to-offline parity and Instrument UI state.

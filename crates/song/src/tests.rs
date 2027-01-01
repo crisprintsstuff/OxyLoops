@@ -1,11 +1,13 @@
 use super::*;
 
-fn note(step: u16) -> Note {
+fn note(step: u32) -> Note {
     Note {
-        step,
-        pitch: 0,
-        length: 1,
+        tick: step * TICKS_PER_STEP as u32,
+        pitch: ROOT_PITCH,
+        length: TICKS_PER_STEP as u32,
         velocity: 90,
+        pan: 0,
+        slide: false,
     }
 }
 
@@ -14,7 +16,7 @@ fn ch_id(song: &Song, idx: usize) -> u32 {
 }
 
 #[test]
-fn v1_migration_and_v5_round_trip() {
+fn v1_migration_and_v6_round_trip() {
     let track = serde_json::json!({
         "mute": false, "solo": false, "level": 80, "tune": 0, "decay": 50,
         "steps": [90,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
@@ -22,11 +24,83 @@ fn v1_migration_and_v5_round_trip() {
     let legacy =
         serde_json::json!({"version": 1, "bpm": 130, "swing": 25, "tracks": vec![track; 6]});
     let song = Song::load(legacy.to_string().as_bytes()).unwrap();
-    assert_eq!(song.version(), 5);
+    assert_eq!(song.version(), 6);
     assert_eq!(song.patterns[0].notes(ch_id(&song, 0)), [note(0)]);
     assert_eq!(Song::load(&song.save()).unwrap(), song);
     assert!(Song::load(b"{\"version\":3}").is_err());
-    assert!(Song::load(b"{\"version\":6}").is_err());
+    assert!(Song::load(b"{\"version\":7}").is_err());
+}
+
+#[test]
+fn v5_migration_and_v6_round_trip() {
+    let base = Song::default();
+    let v5_channels: Vec<serde_json::Value> = base
+        .channels
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "name": c.name,
+                "color": c.color,
+                "generator": c.generator,
+                "inserts": c.inserts,
+                "sample": c.sample,
+                "volume": c.volume,
+                "level": c.level,
+                "pan": c.pan,
+                "mute": c.mute,
+                "solo": c.solo,
+                "tune": c.tune,
+                "decay": c.decay,
+            })
+        })
+        .collect();
+    let kick_id = ch_id(&base, 0);
+    let bass_id = ch_id(&base, 6);
+    let keys_id = ch_id(&base, 7);
+    let v5 = serde_json::json!({
+        "version": 5,
+        "master_inserts": {"bypass": false, "slots": []},
+        "master": 95,
+        "bpm": 124,
+        "swing": 10,
+        "bars": 2,
+        "loop_range": [0, 2],
+        "channels": v5_channels,
+        "patterns": [{
+            "id": 1,
+            "name": "Pat V5",
+            "color": 0,
+            "bars": 1,
+            "tracks": {
+                kick_id.to_string(): [{"step": 0, "pitch": 0, "length": 1, "velocity": 90}],
+                bass_id.to_string(): [{"step": 4, "pitch": 3, "length": 2, "velocity": 80}],
+                keys_id.to_string(): [{"step": 8, "pitch": 7, "length": 4, "velocity": 75}],
+            }
+        }],
+        "playlist_tracks": [{"name": "Track 1", "mute": false}],
+        "clips": [{"id": 1, "pattern_id": 1, "track": 0, "start_step": 0, "length_steps": 16, "offset_steps": 0, "muted": false}],
+        "next_id": 100
+    });
+    let migrated = Song::load(v5.to_string().as_bytes()).unwrap();
+    assert_eq!(migrated.version(), 6);
+    assert_eq!(migrated.loop_range, Some((0, 2)));
+    assert_eq!(migrated.patterns[0].notes(kick_id)[0].pitch, ROOT_PITCH);
+    assert_eq!(migrated.patterns[0].notes(kick_id)[0].tick, 0);
+    assert_eq!(
+        migrated.patterns[0].notes(bass_id)[0].pitch,
+        BASS_ROOT_PITCH + 3
+    );
+    assert_eq!(
+        migrated.patterns[0].notes(bass_id)[0].tick,
+        4 * TICKS_PER_STEP as u32
+    );
+    assert_eq!(
+        migrated.patterns[0].notes(bass_id)[0].length,
+        2 * TICKS_PER_STEP as u32
+    );
+    assert_eq!(migrated.patterns[0].notes(keys_id)[0].pitch, ROOT_PITCH + 7);
+    assert_eq!(Song::load(&migrated.save()).unwrap(), migrated);
 }
 
 #[test]
@@ -92,7 +166,7 @@ fn v2_v3_v4_migration_preserves_differing_banks_samples_volume_and_inserts() {
         "lanes": lanes,
     });
     let migrated = Song::load(v4.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 5);
+    assert_eq!(migrated.version(), 6);
     assert_eq!(migrated.patterns.len(), 2);
     assert_eq!(migrated.channels[0].inserts.slots.len(), 1);
     assert_eq!(
@@ -173,11 +247,11 @@ fn melodic_overlap_and_release() {
         keys,
         vec![
             Note {
-                length: 3,
+                length: 3 * TICKS_PER_STEP as u32,
                 ..note(0)
             },
             Note {
-                pitch: 4,
+                pitch: ROOT_PITCH + 4,
                 ..note(0)
             },
         ],
@@ -191,7 +265,7 @@ fn melodic_overlap_and_release() {
     s.patterns[idx].tracks.insert(
         keys,
         vec![Note {
-            length: 255,
+            length: 255 * TICKS_PER_STEP as u32,
             ..note(1)
         }],
     );
@@ -214,8 +288,22 @@ fn dynamic_channels_multibar_patterns_and_split_unique() {
     let pat_idx = s.add_pattern(2).unwrap();
     let c0 = ch_id(&s, 0);
     let c1 = ch_id(&s, 1);
-    s.toggle_note(pat_idx, c0, 14, 7, 4, 90); // Crosses bar 1 -> bar 2 seam.
-    s.toggle_note(pat_idx, c1, 20, 5, 1, 80); // Pitched drum hit in bar 2.
+    s.toggle_note(
+        pat_idx,
+        c0,
+        14 * TICKS_PER_STEP as u32,
+        BASS_ROOT_PITCH + 7,
+        4 * TICKS_PER_STEP as u32,
+        90,
+    ); // Crosses bar 1 -> bar 2 seam.
+    s.toggle_note(
+        pat_idx,
+        c1,
+        20 * TICKS_PER_STEP as u32,
+        ROOT_PITCH + 5,
+        TICKS_PER_STEP as u32,
+        80,
+    ); // Pitched drum hit in bar 2.
     s.validate().unwrap();
 
     let bar = frames(120) * 2;
@@ -248,7 +336,10 @@ fn dynamic_channels_multibar_patterns_and_split_unique() {
     // Resizing shorter trims crossing notes instead of failing validation.
     s.resize_pattern_bars(pat_idx, 1);
     s.validate().unwrap();
-    assert_eq!(s.patterns[pat_idx].notes(c0)[0].length, 2);
+    assert_eq!(
+        s.patterns[pat_idx].notes(c0)[0].length,
+        2 * TICKS_PER_STEP as u32
+    );
     assert!(s.patterns[pat_idx].notes(c1).is_empty());
 
     // Removing a channel cleans its notes from every pattern.
@@ -391,17 +482,14 @@ fn pitched_sample_obeys_gate_and_drum_one_shot_wraps() {
     let mix = song.render(None);
     assert!(mix[0] > 0.);
     assert_eq!(mix[12000], 0.);
-    // Drum sample with length > 1 is gated to note duration.
+    // Drum sample with length > 1 step is gated to note duration.
     song.patterns[0].tracks.clear();
-    song.patterns[0].notes_mut(kick).push(Note {
-        length: 1,
-        ..note(0)
-    });
+    song.patterns[0].notes_mut(kick).push(note(0));
     let oneshot = song.render(None);
     assert!(oneshot[16000] > 0.);
     song.patterns[0].tracks.clear();
     song.patterns[0].notes_mut(kick).push(Note {
-        length: 2,
+        length: 2 * TICKS_PER_STEP as u32,
         ..note(0)
     });
     let gated = song.render(None);
@@ -661,10 +749,12 @@ fn clip_trim_left_resize_right_and_split_clip_by_channel() {
     song.patterns[0].tracks.insert(
         bass,
         vec![Note {
-            step: 2,
-            pitch: 5,
-            length: 4,
+            tick: 2 * TICKS_PER_STEP as u32,
+            pitch: BASS_ROOT_PITCH + 5,
+            length: 4 * TICKS_PER_STEP as u32,
             velocity: 80,
+            pan: 0,
+            slide: false,
         }],
     );
 
@@ -755,26 +845,26 @@ mod live {
             },
             Command::LiveNoteOn {
                 lane: 31,
-                pitch: 23,
+                pitch: 127,
                 velocity: 95,
                 dry: false,
             },
             Command::LiveNoteOn {
                 lane: 0,
-                pitch: 0,
+                pitch: 60,
                 velocity: 100,
                 dry: true,
             },
             Command::LiveNoteOff {
                 lane: 31,
-                pitch: 23,
+                pitch: 127,
             },
             Command::ReleaseAllLive,
             Command::StartDryPreview,
             Command::StopDryPreview,
             Command::AuditionNote {
                 lane: 12,
-                pitch: 12,
+                pitch: 72,
                 velocity: 85,
             },
         ];
@@ -784,12 +874,30 @@ mod live {
         assert_eq!(Command::decode(0), None);
         assert_eq!(Command::decode(99), None);
         assert_eq!(Command::decode(5 | (32 << 8)), None);
+        assert_eq!(Command::decode(5 | (128 << 16)), None);
         assert_eq!(Command::decode(4 | (64 << 16)), None);
         assert_eq!(Command::decode(10 | (32 << 8)), None);
         assert_eq!(
             Command::decode(3 | (u64::from(f32::NAN.to_bits()) << 32)),
             None
         );
+    }
+
+    fn assert_live_offline_parity(song: Song, label: &str) {
+        song.validate().unwrap();
+        let offline = song.render(None);
+        let loop_frames = frames(song.bpm) * song.bars;
+        let mut engine = LiveEngine::new(song);
+        engine.apply_command(Command::SetPlaying(true));
+        let _ = render_frames(&mut engine, loop_frames);
+        let live = render_frames(&mut engine, loop_frames);
+        assert_eq!(live.len(), offline.len());
+        let max_diff = live
+            .iter()
+            .zip(&offline)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(max_diff < 1e-4, "{label}: max diff was {max_diff}");
     }
 
     #[test]
@@ -822,19 +930,23 @@ mod live {
         song.patterns[0].tracks.insert(
             c6,
             vec![Note {
-                step: 0,
-                pitch: 7,
-                length: 4,
+                tick: 0,
+                pitch: BASS_ROOT_PITCH + 7,
+                length: 4 * TICKS_PER_STEP as u32,
                 velocity: 80,
+                pan: 0,
+                slide: false,
             }],
         );
         song.patterns[0].tracks.insert(
             c8,
             vec![Note {
-                step: 2,
-                pitch: 4,
-                length: 3,
+                tick: 2 * TICKS_PER_STEP as u32,
+                pitch: ROOT_PITCH + 4,
+                length: 3 * TICKS_PER_STEP as u32,
                 velocity: 75,
+                pan: 0,
+                slide: false,
             }],
         );
         song.channels[extra].pan = 55;
@@ -842,21 +954,238 @@ mod live {
         song.clips[0].start_step = 4;
         song.clips[0].length_steps = 40;
         song.master = 90;
-        song.validate().unwrap();
+        assert_live_offline_parity(song, "dry_dynamic_clips");
+    }
 
-        let offline = song.render(None);
-        let loop_frames = frames(song.bpm) * song.bars;
-        let mut engine = LiveEngine::new(song);
-        engine.apply_command(Command::SetPlaying(true));
-        let _ = render_frames(&mut engine, loop_frames);
-        let live = render_frames(&mut engine, loop_frames);
-        assert_eq!(live.len(), offline.len());
-        let max_diff = live
+    #[test]
+    fn choke_groups_cut_voices_in_offline_and_live() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let wav = oxyloops_engine::wav(&vec![0.5; 48000]);
+        let sample = Sample::from_wav("long_hat.wav".into(), &wav).unwrap();
+        song.channels[3].sample = Some(sample); // Open hat
+        song.channels[3].cut_by = 1;
+        song.channels[2].cut = 1; // Closed hat chokes open hat
+
+        let open = ch_id(&song, 3);
+        let closed = ch_id(&song, 2);
+        song.patterns[0].tracks.insert(open, vec![note(0)]);
+        song.patterns[0].tracks.insert(closed, vec![note(4)]);
+
+        let mix = song.render(None);
+        let step4 = frames(120) / STEPS * 4 * 2;
+        // After 4ms choke fade + margin, the open hat DC level is gone (only closed hat decays).
+        let unchoked = {
+            let mut s2 = song.clone();
+            s2.channels[3].cut_by = 0;
+            s2.render(None)
+        };
+        let tail_start = step4 + 4000 * 2;
+        let choked_energy: f32 = mix[tail_start..tail_start + 4000]
             .iter()
-            .zip(&offline)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(max_diff < 1e-4, "max diff was {max_diff}");
+            .map(|x| x.abs())
+            .sum();
+        let unchoked_energy: f32 = unchoked[tail_start..tail_start + 4000]
+            .iter()
+            .map(|x| x.abs())
+            .sum();
+        assert!(
+            choked_energy < unchoked_energy * 0.25,
+            "choked={choked_energy}, unchoked={unchoked_energy}"
+        );
+        // Muting the cutter prevents choking audible targets.
+        let mut muted_cutter = song.clone();
+        muted_cutter.channels[2].mute = true;
+        let muted_mix = muted_cutter.render(None);
+        assert!(muted_mix[tail_start] > 0.2);
+
+        assert_live_offline_parity(song, "choke_groups");
+    }
+
+    #[test]
+    fn dahdsr_sampler_envelope_shapes_attack_sustain_release() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let wav = oxyloops_engine::wav(&vec![0.8; 48000]);
+        song.channels[7].sample = Some(Sample::from_wav("tone.wav".into(), &wav).unwrap());
+        song.channels[7].envelope = synth::Envelope {
+            enabled: true,
+            delay_ms: 0,
+            attack_ms: 50,
+            hold_ms: 0,
+            decay_ms: 50,
+            sustain: 50,
+            release_ms: 100,
+        };
+        let keys = ch_id(&song, 7);
+        song.patterns[0].tracks.insert(
+            keys,
+            vec![Note {
+                tick: 0,
+                pitch: ROOT_PITCH,
+                length: 4 * TICKS_PER_STEP as u32, // 0.5 s = 24000 frames
+                velocity: 100,
+                pan: 0,
+                slide: false,
+            }],
+        );
+        let mix = song.render(None);
+        // Attack starts low and ramps up.
+        assert!(mix[0].abs() < mix[2000 * 2].abs());
+        // Release tail continues past gate end (24000 frames) and fades to zero.
+        assert!(mix[25000 * 2].abs() > 0.05);
+        assert!(mix[32000 * 2].abs() < 1e-4);
+        assert_live_offline_parity(song, "dahdsr_sampler");
+    }
+
+    #[test]
+    fn three_osc_synth_filter_presets_and_live_parity() {
+        for (preset, name) in synth::SynthPreset::ALL {
+            let (patch, env) = preset.apply();
+            patch.validate().unwrap();
+            env.validate().unwrap();
+            let mut voice = synth::SynthVoice::new(patch, &env, 60, 0, RATE / 4);
+            let mut rendered = Vec::new();
+            while let Some(f) = voice.next_frame() {
+                rendered.push(f);
+            }
+            assert!(!rendered.is_empty(), "preset {name} was silent");
+            assert!(
+                rendered.iter().flatten().all(|x| x.is_finite()),
+                "preset {name} produced non-finite sample"
+            );
+            assert!(
+                rendered.iter().flatten().any(|x| x.abs() > 0.01),
+                "preset {name} had near-zero output"
+            );
+        }
+
+        // Exercise all waves & filter modes directly.
+        for (wave, _) in synth::Wave::ALL {
+            for (mode, _) in synth::FilterMode::ALL {
+                let mut patch = synth::SynthPatch::default();
+                patch.oscs[0].wave = wave;
+                patch.oscs[1].level = 0;
+                patch.oscs[2].level = 0;
+                patch.filter.mode = mode;
+                patch.validate().unwrap();
+                let mut voice =
+                    synth::SynthVoice::new(patch, &synth::Envelope::synth_default(), 64, 0, 512);
+                let mut any = false;
+                for _ in 0..512 {
+                    if let Some(f) = voice.next_frame() {
+                        assert!(f[0].is_finite() && f[1].is_finite());
+                        any |= f[0].abs() > 1e-4;
+                    }
+                }
+                assert!(any);
+            }
+        }
+
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let synth_idx = song.add_channel(Generator::Synth).unwrap();
+        let sid = ch_id(&song, synth_idx);
+        song.patterns[0].tracks.insert(
+            sid,
+            vec![
+                Note {
+                    tick: 0,
+                    pitch: 48,
+                    length: 4 * TICKS_PER_STEP as u32,
+                    velocity: 90,
+                    pan: -30,
+                    slide: false,
+                },
+                Note {
+                    tick: 8 * TICKS_PER_STEP as u32,
+                    pitch: 64,
+                    length: 4 * TICKS_PER_STEP as u32,
+                    velocity: 85,
+                    pan: 40,
+                    slide: false,
+                },
+            ],
+        );
+        // Reject invalid synth parameters.
+        let mut bad = song.clone();
+        bad.channels[synth_idx].synth.filter.cutoff = 10;
+        assert!(bad.validate().is_err());
+
+        assert_live_offline_parity(song, "three_osc_synth");
+    }
+
+    #[test]
+    fn slide_notes_triplets_and_per_note_pan_parity() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let synth_idx = song.add_channel(Generator::Synth).unwrap();
+        let sid = ch_id(&song, synth_idx);
+        let keys = ch_id(&song, 7);
+        // Triplet 1/8 notes = 16 ticks apart (192 / 12 = 16), plus per-note pan and slide glide.
+        song.patterns[0].tracks.insert(
+            sid,
+            vec![
+                Note {
+                    tick: 0,
+                    pitch: 48,
+                    length: 12 * TICKS_PER_STEP as u32,
+                    velocity: 90,
+                    pan: -100,
+                    slide: false,
+                },
+                Note {
+                    tick: 4 * TICKS_PER_STEP as u32,
+                    pitch: 60,
+                    length: 4 * TICKS_PER_STEP as u32,
+                    velocity: 90,
+                    pan: 0,
+                    slide: true,
+                },
+            ],
+        );
+        song.patterns[0].tracks.insert(
+            keys,
+            vec![
+                Note {
+                    tick: 0,
+                    pitch: 60,
+                    length: 16,
+                    velocity: 85,
+                    pan: -100,
+                    slide: false,
+                },
+                Note {
+                    tick: 16,
+                    pitch: 64,
+                    length: 16,
+                    velocity: 85,
+                    pan: 100,
+                    slide: false,
+                },
+                Note {
+                    tick: 32,
+                    pitch: 67,
+                    length: 16,
+                    velocity: 85,
+                    pan: 0,
+                    slide: false,
+                },
+            ],
+        );
+        assert_live_offline_parity(song, "slide_triplet_pan");
     }
 
     #[test]

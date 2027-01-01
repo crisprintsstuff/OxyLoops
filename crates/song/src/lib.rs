@@ -1,4 +1,4 @@
-//! Device-independent version 5 song document and stereo renderer.
+//! Device-independent version 6 song document and stereo renderer.
 use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +11,8 @@ use effects::Chain;
 pub mod realtime;
 mod sample;
 pub use sample::Sample;
+pub mod synth;
+use synth::{Envelope, SynthPatch, SynthVoice, pan_gains};
 
 pub const LANES: usize = 8;
 pub const BARS: usize = 32;
@@ -22,6 +24,12 @@ pub const MAX_PLAYLIST_TRACKS: usize = 32;
 pub const MAX_SONG_BARS: usize = 256;
 pub const MAX_CLIPS: usize = 1024;
 pub const MASTER_METER: usize = MAX_CHANNELS;
+pub const TICKS_PER_STEP: usize = 12;
+pub const TICKS_PER_BAR: usize = STEPS * TICKS_PER_STEP;
+pub const MAX_PITCH: u8 = 127;
+pub const ROOT_PITCH: u8 = 60;
+pub const BASS_ROOT_PITCH: u8 = 36;
+pub const MAX_CHOKE_GROUP: u8 = 16;
 pub const NAMES: [&str; LANES] = [
     "Kick",
     "Snare",
@@ -45,10 +53,11 @@ pub enum Generator {
     LowTom,
     Bass,
     Keys,
+    Synth,
 }
 
 impl Generator {
-    pub const ALL: [Self; 8] = [
+    pub const STARTERS: [Self; 8] = [
         Self::Kick,
         Self::Snare,
         Self::ClosedHat,
@@ -59,6 +68,18 @@ impl Generator {
         Self::Keys,
     ];
 
+    pub const ALL: [Self; 9] = [
+        Self::Kick,
+        Self::Snare,
+        Self::ClosedHat,
+        Self::OpenHat,
+        Self::Clap,
+        Self::LowTom,
+        Self::Bass,
+        Self::Keys,
+        Self::Synth,
+    ];
+
     pub fn drum_voice(self) -> Option<usize> {
         match self {
             Self::Kick => Some(0),
@@ -67,12 +88,20 @@ impl Generator {
             Self::OpenHat => Some(3),
             Self::Clap => Some(4),
             Self::LowTom => Some(5),
-            Self::Bass | Self::Keys => None,
+            Self::Bass | Self::Keys | Self::Synth => None,
         }
     }
 
     pub fn is_pitched_default(self) -> bool {
-        matches!(self, Self::Bass | Self::Keys)
+        matches!(self, Self::Bass | Self::Keys | Self::Synth)
+    }
+
+    pub fn default_pitch(self, has_sample: bool) -> u8 {
+        if !has_sample && self == Self::Bass {
+            BASS_ROOT_PITCH
+        } else {
+            ROOT_PITCH
+        }
     }
 
     pub fn default_name(self) -> &'static str {
@@ -85,6 +114,7 @@ impl Generator {
             Self::LowTom => "Low tom",
             Self::Bass => "Bass",
             Self::Keys => "Keys",
+            Self::Synth => "3-Osc Synth",
         }
     }
 
@@ -98,21 +128,26 @@ impl Generator {
             Self::LowTom => 5,
             Self::Bass => 6,
             Self::Keys => 7,
+            Self::Synth => 3,
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Note {
-    pub step: u16,
+    pub tick: u32,
     pub pitch: u8,
-    pub length: u16,
+    pub length: u32,
     pub velocity: u8,
+    #[serde(default)]
+    pub pan: i8,
+    #[serde(default)]
+    pub slide: bool,
 }
 
 impl Note {
-    pub fn covers(self, step: u16, pitch: u8) -> bool {
-        self.pitch == pitch && (self.step..self.step.saturating_add(self.length)).contains(&step)
+    pub fn covers(self, tick: u32, pitch: u8) -> bool {
+        self.pitch == pitch && (self.tick..self.tick.saturating_add(self.length)).contains(&tick)
     }
 }
 
@@ -168,6 +203,14 @@ pub struct Channel {
     pub solo: bool,
     pub tune: i8,
     pub decay: u8,
+    #[serde(default)]
+    pub cut: u8,
+    #[serde(default)]
+    pub cut_by: u8,
+    #[serde(default)]
+    pub envelope: Envelope,
+    #[serde(default)]
+    pub synth: SynthPatch,
 }
 
 impl Channel {
@@ -186,7 +229,19 @@ impl Channel {
             solo: false,
             tune: 0,
             decay: 50,
+            cut: 0,
+            cut_by: 0,
+            envelope: if generator == Generator::Synth {
+                Envelope::synth_default()
+            } else {
+                Envelope::default()
+            },
+            synth: SynthPatch::default(),
         }
+    }
+
+    pub fn default_pitch(&self) -> u8 {
+        self.generator.default_pitch(self.sample.is_some())
     }
 }
 
@@ -213,6 +268,10 @@ impl Pattern {
 
     pub fn steps(&self) -> usize {
         self.bars * STEPS
+    }
+
+    pub fn ticks(&self) -> usize {
+        self.bars * TICKS_PER_BAR
     }
 
     pub fn notes(&self, channel_id: u32) -> &[Note] {
@@ -273,7 +332,7 @@ fn unity() -> u8 {
 
 impl Default for Song {
     fn default() -> Self {
-        let channels = Generator::ALL
+        let channels = Generator::STARTERS
             .into_iter()
             .enumerate()
             .map(|(i, g)| Channel::new((i + 1) as u32, g))
@@ -295,7 +354,7 @@ impl Default for Song {
             muted: false,
         }];
         Self {
-            version: 5,
+            version: 6,
             master_inserts: Chain::default(),
             master: 100,
             bpm: 120,
@@ -369,8 +428,154 @@ struct LegacySongV4 {
     lanes: [LegacyLane; LANES],
 }
 
+#[derive(Deserialize)]
+struct LegacyNoteV5 {
+    step: u16,
+    pitch: u8,
+    length: u16,
+    velocity: u8,
+}
+#[derive(Deserialize)]
+struct LegacyPatternV5 {
+    id: u32,
+    name: String,
+    color: usize,
+    bars: usize,
+    #[serde(default)]
+    tracks: BTreeMap<u32, Vec<LegacyNoteV5>>,
+}
+#[derive(Deserialize)]
+struct LegacyChannelV5 {
+    id: u32,
+    name: String,
+    color: usize,
+    generator: Generator,
+    #[serde(default)]
+    inserts: Chain,
+    #[serde(default)]
+    sample: Option<Sample>,
+    #[serde(default)]
+    volume: VolumeCurve,
+    level: u8,
+    pan: i8,
+    mute: bool,
+    solo: bool,
+    tune: i8,
+    decay: u8,
+}
+#[derive(Deserialize)]
+struct LegacySongV5 {
+    #[serde(default)]
+    master_inserts: Chain,
+    #[serde(default = "unity")]
+    master: u8,
+    bpm: u16,
+    swing: u8,
+    bars: usize,
+    #[serde(default)]
+    loop_range: Option<(usize, usize)>,
+    channels: Vec<LegacyChannelV5>,
+    patterns: Vec<LegacyPatternV5>,
+    playlist_tracks: Vec<PlaylistTrack>,
+    clips: Vec<Clip>,
+    next_id: u32,
+}
+
+fn migrate_v5(old: LegacySongV5) -> Song {
+    let mut base_pitches = BTreeMap::new();
+    let channels: Vec<Channel> = old
+        .channels
+        .into_iter()
+        .map(|c| {
+            let has_sample = c.sample.is_some();
+            base_pitches.insert(c.id, c.generator.default_pitch(has_sample));
+            Channel {
+                id: c.id,
+                name: c.name,
+                color: c.color,
+                generator: c.generator,
+                inserts: c.inserts,
+                sample: c.sample,
+                volume: c.volume,
+                level: c.level,
+                pan: c.pan,
+                mute: c.mute,
+                solo: c.solo,
+                tune: c.tune,
+                decay: c.decay,
+                cut: 0,
+                cut_by: 0,
+                envelope: if c.generator == Generator::Synth {
+                    Envelope::synth_default()
+                } else {
+                    Envelope::default()
+                },
+                synth: SynthPatch::default(),
+            }
+        })
+        .collect();
+    let patterns = old
+        .patterns
+        .into_iter()
+        .map(|p| {
+            let tracks = p
+                .tracks
+                .into_iter()
+                .map(|(ch_id, notes)| {
+                    let base = base_pitches.get(&ch_id).copied().unwrap_or(ROOT_PITCH);
+                    let mapped = notes
+                        .into_iter()
+                        .map(|n| Note {
+                            tick: u32::from(n.step) * TICKS_PER_STEP as u32,
+                            pitch: n.pitch.saturating_add(base).min(MAX_PITCH),
+                            length: u32::from(n.length) * TICKS_PER_STEP as u32,
+                            velocity: n.velocity,
+                            pan: 0,
+                            slide: false,
+                        })
+                        .collect();
+                    (ch_id, mapped)
+                })
+                .collect();
+            Pattern {
+                id: p.id,
+                name: p.name,
+                color: p.color,
+                bars: p.bars,
+                tracks,
+            }
+        })
+        .collect();
+    Song {
+        version: 6,
+        master_inserts: old.master_inserts,
+        master: old.master,
+        bpm: old.bpm,
+        swing: old.swing,
+        bars: old.bars,
+        loop_range: old.loop_range,
+        channels,
+        patterns,
+        playlist_tracks: old.playlist_tracks,
+        clips: old.clips,
+        next_id: old.next_id,
+    }
+}
+
 pub(crate) fn step_frame(bar_frames: usize, swing: u8, abs_step: usize) -> usize {
     (abs_step / STEPS) * bar_frames + onset(bar_frames, abs_step % STEPS, swing)
+}
+
+pub(crate) fn tick_frame(bar_frames: usize, swing: u8, abs_tick: usize) -> usize {
+    let step = abs_tick / TICKS_PER_STEP;
+    let rem = abs_tick % TICKS_PER_STEP;
+    let start = step_frame(bar_frames, swing, step);
+    if rem == 0 {
+        start
+    } else {
+        let next = step_frame(bar_frames, swing, step + 1);
+        start + (next.saturating_sub(start) * rem) / TICKS_PER_STEP
+    }
 }
 
 impl Song {
@@ -399,10 +604,12 @@ impl Song {
                     for (step, velocity) in t.steps.into_iter().enumerate() {
                         if velocity > 0 {
                             song.patterns[0].notes_mut(ch_id).push(Note {
-                                step: step as u16,
-                                pitch: 0,
-                                length: 1,
+                                tick: (step * TICKS_PER_STEP) as u32,
+                                pitch: ROOT_PITCH,
+                                length: TICKS_PER_STEP as u32,
                                 velocity,
+                                pan: 0,
+                                slide: false,
                             });
                         }
                     }
@@ -413,7 +620,11 @@ impl Song {
                 let old: LegacySongV4 = serde_json::from_value(value).map_err(|e| e.to_string())?;
                 migrate_v4(old)?
             }
-            Some(5) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+            Some(5) => {
+                let old: LegacySongV5 = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                migrate_v5(old)
+            }
+            Some(6) => serde_json::from_value(value).map_err(|e| e.to_string())?,
             _ => return Err("Unsupported OxyLoops project version".into()),
         };
         song.validate()?;
@@ -422,7 +633,7 @@ impl Song {
 
     pub fn validate(&self) -> Result<(), String> {
         self.master_inserts.validate()?;
-        if self.version != 5
+        if self.version != 6
             || self.master > 100
             || !(40..=240).contains(&self.bpm)
             || self.swing > 75
@@ -450,6 +661,11 @@ impl Song {
             if let Some(sample) = &ch.sample {
                 sample.validate()?;
             }
+            ch.envelope.validate()?;
+            ch.synth.validate()?;
+            if ch.cut > MAX_CHOKE_GROUP || ch.cut_by > MAX_CHOKE_GROUP {
+                return Err(format!("Invalid choke group on {}", ch.name));
+            }
             if ch.volume.points.len() > MAX_SONG_BARS + 1
                 || ch.volume.points.iter().any(|&v| v > 100)
                 || ch.level > 100
@@ -476,25 +692,31 @@ impl Song {
                 return Err("Invalid pattern metadata".into());
             }
             let max_steps = pat.steps();
+            let max_ticks = pat.ticks() as u32;
             pattern_steps.insert(pat.id, max_steps);
             for (&ch_id, notes) in &pat.tracks {
                 if !channel_ids.contains(&ch_id) {
                     return Err("Pattern references unknown channel".into());
                 }
-                let mut occupied = vec![[false; 24]; max_steps];
+                let mut intervals: Vec<(bool, u8, u32, u32)> = Vec::with_capacity(notes.len());
                 for n in notes {
-                    let end = usize::from(n.step).checked_add(usize::from(n.length));
+                    let end = n.tick.checked_add(n.length);
                     if n.length == 0
-                        || end.is_none_or(|e| e > max_steps)
-                        || n.pitch >= 24
+                        || end.is_none_or(|e| e > max_ticks)
+                        || n.pitch > MAX_PITCH
                         || !(1..=100).contains(&n.velocity)
+                        || !(-100..=100).contains(&n.pan)
                     {
                         return Err("Invalid note".into());
                     }
-                    for row in &mut occupied[usize::from(n.step)..usize::from(n.step + n.length)] {
-                        if std::mem::replace(&mut row[n.pitch as usize], true) {
-                            return Err("Overlapping notes on one key".into());
-                        }
+                    intervals.push((n.slide, n.pitch, n.tick, n.tick + n.length));
+                }
+                intervals.sort_unstable();
+                for pair in intervals.windows(2) {
+                    let a = pair[0];
+                    let b = pair[1];
+                    if a.0 == b.0 && a.1 == b.1 && b.2 < a.3 {
+                        return Err("Overlapping notes on one key".into());
                     }
                 }
             }
@@ -723,20 +945,20 @@ impl Song {
         };
         let bars = bars.clamp(1, MAX_PATTERN_BARS);
         pat.bars = bars;
-        let max_steps = pat.steps() as u16;
+        let max_steps = pat.steps();
+        let max_ticks = pat.ticks() as u32;
         for notes in pat.tracks.values_mut() {
-            notes.retain(|n| n.step < max_steps);
+            notes.retain(|n| n.tick < max_ticks);
             for n in notes.iter_mut() {
-                let room = max_steps - n.step;
+                let room = max_ticks - n.tick;
                 n.length = n.length.min(room).max(1);
             }
         }
         pat.prune_empty();
         let pat_id = pat.id;
-        let new_steps = max_steps as usize;
         for clip in &mut self.clips {
-            if clip.pattern_id == pat_id && clip.offset_steps >= new_steps {
-                clip.offset_steps %= new_steps;
+            if clip.pattern_id == pat_id && clip.offset_steps >= max_steps {
+                clip.offset_steps %= max_steps;
             }
         }
     }
@@ -874,36 +1096,65 @@ impl Song {
         &mut self,
         pattern_idx: usize,
         channel_id: u32,
-        step: u16,
+        tick: u32,
         pitch: u8,
-        length: u16,
+        length: u32,
         velocity: u8,
+    ) {
+        self.toggle_note_with(
+            pattern_idx,
+            channel_id,
+            tick,
+            pitch,
+            length,
+            velocity,
+            0,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn toggle_note_with(
+        &mut self,
+        pattern_idx: usize,
+        channel_id: u32,
+        tick: u32,
+        pitch: u8,
+        length: u32,
+        velocity: u8,
+        pan: i8,
+        slide: bool,
     ) {
         let Some(pat) = self.patterns.get_mut(pattern_idx) else {
             return;
         };
-        let max_steps = pat.steps() as u16;
-        if step >= max_steps || pitch >= 24 {
+        let max_ticks = pat.ticks() as u32;
+        if tick >= max_ticks || pitch > MAX_PITCH {
             return;
         }
         let notes = pat.notes_mut(channel_id);
-        if let Some(i) = notes.iter().position(|n| n.covers(step, pitch)) {
+        if let Some(i) = notes
+            .iter()
+            .position(|n| n.slide == slide && n.covers(tick, pitch))
+        {
             notes.remove(i);
             pat.prune_empty();
             return;
         }
         let next = notes
             .iter()
-            .filter(|n| n.pitch == pitch && n.step > step)
-            .map(|n| n.step)
+            .filter(|n| n.slide == slide && n.pitch == pitch && n.tick > tick)
+            .map(|n| n.tick)
             .min()
-            .unwrap_or(max_steps);
-        let len = length.max(1).min(next - step);
+            .unwrap_or(max_ticks);
+        let len = length.max(1).min(next - tick);
         notes.push(Note {
-            step,
+            tick,
             pitch,
             length: len,
             velocity: velocity.clamp(1, 100),
+            pan: pan.clamp(-100, 100),
+            slide,
         });
     }
 
@@ -918,10 +1169,20 @@ impl Song {
     pub fn preview(&self, index: usize, pitch: u8) -> Vec<[f32; 2]> {
         let ch = &self.channels[index];
         if let Some(source) = &ch.sample {
-            return source.play(i32::from(ch.tune) + i32::from(pitch), usize::MAX);
+            let semis = i32::from(ch.tune) + i32::from(pitch) - i32::from(ROOT_PITCH);
+            return source.play(semis, usize::MAX);
+        }
+        if ch.generator == Generator::Synth {
+            let mut voice = SynthVoice::new(ch.synth, &ch.envelope, pitch, ch.tune, RATE / 3);
+            let mut out = Vec::with_capacity(RATE / 2);
+            while let Some(frame) = voice.next_frame() {
+                out.push(frame);
+            }
+            return out;
         }
         let mono = if let Some(voice) = ch.generator.drum_voice() {
-            let eff_tune = (i16::from(ch.tune) + i16::from(pitch)).clamp(-12, 12) as i8;
+            let off = i32::from(pitch) - i32::from(ROOT_PITCH);
+            let eff_tune = (i32::from(ch.tune) + off).clamp(-12, 12) as i8;
             hit(voice, eff_tune, ch.decay)
         } else {
             tone(ch.generator, pitch, ch, RATE / 3)
@@ -932,14 +1193,32 @@ impl Song {
     fn note_sound(&self, ch: &Channel, note: Note, dur_frames: usize) -> Vec<[f32; 2]> {
         let is_drum = ch.generator.drum_voice().is_some();
         if let Some(source) = &ch.sample {
-            let limit = if is_drum && note.length == 1 {
+            let limit = if is_drum
+                && usize::from(note.length as u16) <= TICKS_PER_STEP
+                && !ch.envelope.enabled
+            {
                 usize::MAX
             } else {
                 dur_frames.max(1)
             };
-            source.play(i32::from(ch.tune) + i32::from(note.pitch), limit)
+            let semis = i32::from(ch.tune) + i32::from(note.pitch) - i32::from(ROOT_PITCH);
+            source.play(semis, limit)
+        } else if ch.generator == Generator::Synth {
+            let mut voice = SynthVoice::new(
+                ch.synth,
+                &ch.envelope,
+                note.pitch,
+                ch.tune,
+                dur_frames.max(1),
+            );
+            let mut out = Vec::with_capacity(dur_frames.max(1));
+            while let Some(frame) = voice.next_frame() {
+                out.push(frame);
+            }
+            out
         } else if let Some(voice) = ch.generator.drum_voice() {
-            let eff_tune = (i16::from(ch.tune) + i16::from(note.pitch)).clamp(-12, 12) as i8;
+            let off = i32::from(note.pitch) - i32::from(ROOT_PITCH);
+            let eff_tune = (i32::from(ch.tune) + off).clamp(-12, 12) as i8;
             hit(voice, eff_tune, ch.decay)
                 .into_iter()
                 .map(|s| [s, s])
@@ -963,15 +1242,13 @@ impl Song {
         let is_drum_synth = ch.sample.is_none() && ch.generator.drum_voice().is_some();
         let is_drum_sample = ch.sample.is_some() && ch.generator.drum_voice().is_some();
         for &note in notes {
-            let start = step_frame(bar_frames, self.swing, note.step as usize);
-            let end = step_frame(
-                bar_frames,
-                self.swing,
-                usize::from(note.step) + usize::from(note.length),
-            );
+            let start = tick_frame(bar_frames, self.swing, note.tick as usize);
+            let end = tick_frame(bar_frames, self.swing, (note.tick + note.length) as usize);
             let owned;
-            let sound = if (is_drum_synth && note.pitch == 0)
-                || (is_drum_sample && note.pitch == 0 && note.length == 1)
+            let sound = if (is_drum_synth && note.pitch == ROOT_PITCH)
+                || (is_drum_sample
+                    && note.pitch == ROOT_PITCH
+                    && note.length as usize <= TICKS_PER_STEP)
             {
                 drum_zero
                     .get_or_insert_with(|| self.note_sound(ch, note, end.saturating_sub(start)))
@@ -1002,6 +1279,7 @@ impl Song {
             self.bars
         };
         let song_steps = count_bars * STEPS;
+        let song_ticks = count_bars * TICKS_PER_BAR;
         let bar = frames(self.bpm);
         let len = bar * count_bars;
         let mut mix = vec![0f32; len * 2];
@@ -1037,21 +1315,12 @@ impl Song {
                 .collect()
         };
 
+        // Collect audible non-slide choke trigger frames per cut group.
+        let mut cut_events: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
         for (index, ch) in self.channels.iter().enumerate() {
-            if !self.audible(index) {
+            if !self.audible(index) || ch.cut == 0 {
                 continue;
             }
-            let automate = pattern_idx.is_none() && !ch.volume.is_neutral();
-            let pan = f32::from(ch.pan) / 100.;
-            let gains =
-                [1. - pan.max(0.), 1. + pan.min(0.)].map(|g| g * f32::from(ch.level) / 100.);
-
-            let mut drum_zero = None;
-            let mut phrase_cache: BTreeMap<u32, Vec<[f32; 2]>> = BTreeMap::new();
-            let mut spans: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count_bars];
-            let mut extra_notes: Vec<(usize, Note, usize)> = Vec::new();
-            let mut has_audio = false;
-
             for clip in &active_clips {
                 let Some(pat) = self.pattern_by_id(clip.pattern_id) else {
                     continue;
@@ -1060,42 +1329,174 @@ impl Song {
                 if notes.is_empty() {
                     continue;
                 }
-                let pat_steps = pat.steps();
-                let clip_end = (clip.start_step + clip.length_steps).min(song_steps);
-                let aligned_full = clip.start_step.is_multiple_of(STEPS)
-                    && clip.offset_steps == 0
-                    && (clip_end - clip.start_step).is_multiple_of(pat_steps);
-                if aligned_full {
-                    let phrase = phrase_cache
-                        .entry(pat.id)
-                        .or_insert_with(|| self.pattern_phrase(ch, notes, bar, &mut drum_zero));
-                    let start_bar = clip.start_step / STEPS;
-                    let repeats = (clip_end - clip.start_step) / pat_steps;
-                    for r in 0..repeats {
-                        let base_bar = start_bar + r * pat.bars;
-                        for part in 0..phrase.len().div_ceil(bar) {
-                            spans[(base_bar + part) % count_bars].push((pat.id, part * bar));
+                let pat_ticks = pat.ticks();
+                let clip_start_tick = clip.start_step * TICKS_PER_STEP;
+                let clip_end_tick =
+                    (clip.start_step + clip.length_steps).min(song_steps) * TICKS_PER_STEP;
+                let clip_offset_tick = clip.offset_steps * TICKS_PER_STEP;
+                let clip_len_ticks = clip_end_tick.saturating_sub(clip_start_tick);
+                let mut base = 0usize;
+                while base < clip_len_ticks + clip_offset_tick {
+                    for &note in notes {
+                        if note.slide {
+                            continue;
+                        }
+                        let rel = base as isize + note.tick as isize - clip_offset_tick as isize;
+                        if rel >= 0 && (rel as usize) < clip_len_ticks {
+                            let abs_tick = (clip_start_tick + rel as usize).min(song_ticks);
+                            let frame = tick_frame(bar, self.swing, abs_tick);
+                            cut_events.entry(ch.cut).or_default().push(frame);
                         }
                     }
-                    has_audio = true;
+                    base += pat_ticks;
+                }
+            }
+        }
+        for list in cut_events.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        for (index, ch) in self.channels.iter().enumerate() {
+            if !self.audible(index) {
+                continue;
+            }
+            let automate = pattern_idx.is_none() && !ch.volume.is_neutral();
+            let gains = pan_gains(ch.pan).map(|g| g * f32::from(ch.level) / 100.);
+
+            let has_choke = ch.cut_by != 0 && cut_events.contains_key(&ch.cut_by);
+            let mut has_notes = false;
+            let mut has_advanced = false;
+            for clip in &active_clips {
+                let Some(pat) = self.pattern_by_id(clip.pattern_id) else {
+                    continue;
+                };
+                let notes = pat.notes(ch.id);
+                if notes.is_empty() {
+                    continue;
+                }
+                has_notes = true;
+                if notes.iter().any(|n| {
+                    n.slide
+                        || n.pan != 0
+                        || !(n.tick as usize).is_multiple_of(TICKS_PER_STEP)
+                        || !(n.length as usize).is_multiple_of(TICKS_PER_STEP)
+                }) {
+                    has_advanced = true;
+                }
+            }
+            if !has_notes {
+                continue;
+            }
+
+            let needs_stateful = ch.generator == Generator::Synth
+                || ch.envelope.enabled
+                || has_choke
+                || has_advanced;
+            let mut phrase_cache: BTreeMap<u32, Vec<[f32; 2]>> = BTreeMap::new();
+            let mut spans: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count_bars];
+            let full_track = if needs_stateful {
+                let chokes = if ch.cut_by != 0 {
+                    cut_events.get(&ch.cut_by).map_or(&[][..], Vec::as_slice)
                 } else {
-                    for abs_step in clip.start_step..clip_end {
-                        let pat_step =
-                            (clip.offset_steps + (abs_step - clip.start_step)) % pat_steps;
-                        for &note in notes {
-                            if usize::from(note.step) == pat_step {
-                                let eff_len = usize::from(note.length).min(clip_end - abs_step);
-                                extra_notes.push((abs_step, note, eff_len));
-                                has_audio = true;
+                    &[]
+                };
+                let track = realtime::render_channel_offline(
+                    self,
+                    index,
+                    &active_clips,
+                    chokes,
+                    song_ticks,
+                    bar,
+                    len,
+                );
+                if track.is_none() {
+                    continue;
+                }
+                track
+            } else {
+                let mut drum_zero = None;
+                let mut extra_notes: Vec<(usize, Note, usize)> = Vec::new();
+                let mut has_audio = false;
+
+                for clip in &active_clips {
+                    let Some(pat) = self.pattern_by_id(clip.pattern_id) else {
+                        continue;
+                    };
+                    let notes = pat.notes(ch.id);
+                    if notes.is_empty() {
+                        continue;
+                    }
+                    let pat_steps = pat.steps();
+                    let clip_end = (clip.start_step + clip.length_steps).min(song_steps);
+                    let aligned_full = clip.start_step.is_multiple_of(STEPS)
+                        && clip.offset_steps == 0
+                        && (clip_end - clip.start_step).is_multiple_of(pat_steps);
+                    if aligned_full {
+                        let phrase = phrase_cache
+                            .entry(pat.id)
+                            .or_insert_with(|| self.pattern_phrase(ch, notes, bar, &mut drum_zero));
+                        let start_bar = clip.start_step / STEPS;
+                        let repeats = (clip_end - clip.start_step) / pat_steps;
+                        for r in 0..repeats {
+                            let base_bar = start_bar + r * pat.bars;
+                            for part in 0..phrase.len().div_ceil(bar) {
+                                spans[(base_bar + part) % count_bars].push((pat.id, part * bar));
+                            }
+                        }
+                        has_audio = true;
+                    } else {
+                        for abs_step in clip.start_step..clip_end {
+                            let pat_step =
+                                (clip.offset_steps + (abs_step - clip.start_step)) % pat_steps;
+                            let pat_tick = (pat_step * TICKS_PER_STEP) as u32;
+                            for &note in notes {
+                                if note.tick == pat_tick {
+                                    let eff_steps = (note.length as usize / TICKS_PER_STEP)
+                                        .min(clip_end - abs_step);
+                                    extra_notes.push((abs_step, note, eff_steps));
+                                    has_audio = true;
+                                }
                             }
                         }
                     }
                 }
-            }
+                if !has_audio {
+                    continue;
+                }
 
-            if !has_audio {
-                continue;
-            }
+                let needs_full_buf = ch.inserts.active() || !extra_notes.is_empty();
+                needs_full_buf.then(|| {
+                    let mut track = vec![[0.; 2]; len];
+                    for (dst, parts) in track.chunks_exact_mut(bar).zip(&spans) {
+                        if !parts.is_empty() {
+                            dst.fill([0.; 2]);
+                            for &(pat_id, offset) in parts {
+                                let tail = &phrase_cache[&pat_id][offset..];
+                                for (frame, s) in dst.iter_mut().zip(tail) {
+                                    frame[0] += s[0];
+                                    frame[1] += s[1];
+                                }
+                            }
+                        }
+                    }
+                    for (abs_step, note, eff_steps) in extra_notes {
+                        let start = step_frame(bar, self.swing, abs_step);
+                        let end = step_frame(bar, self.swing, abs_step + eff_steps);
+                        let sound = self.note_sound(ch, note, end.saturating_sub(start));
+                        let gain = f32::from(note.velocity) / 100.;
+                        for (i, s) in sound.iter().enumerate() {
+                            let pos = (start + i) % len;
+                            track[pos][0] += gain * s[0];
+                            track[pos][1] += gain * s[1];
+                        }
+                    }
+                    if ch.inserts.active() {
+                        ch.inserts.process(&mut track, self.bpm);
+                    }
+                    track
+                })
+            };
 
             let sum_bar = |dst: &mut [[f32; 2]], parts: &[(u32, usize)]| {
                 dst.fill([0.; 2]);
@@ -1107,31 +1508,6 @@ impl Song {
                     }
                 }
             };
-
-            let needs_full_buf = ch.inserts.active() || !extra_notes.is_empty();
-            let full_track = needs_full_buf.then(|| {
-                let mut track = vec![[0.; 2]; len];
-                for (dst, parts) in track.chunks_exact_mut(bar).zip(&spans) {
-                    if !parts.is_empty() {
-                        sum_bar(dst, parts);
-                    }
-                }
-                for (abs_step, note, eff_len) in extra_notes {
-                    let start = step_frame(bar, self.swing, abs_step);
-                    let end = step_frame(bar, self.swing, abs_step + eff_len);
-                    let sound = self.note_sound(ch, note, end.saturating_sub(start));
-                    let gain = f32::from(note.velocity) / 100.;
-                    for (i, s) in sound.iter().enumerate() {
-                        let pos = (start + i) % len;
-                        track[pos][0] += gain * s[0];
-                        track[pos][1] += gain * s[1];
-                    }
-                }
-                if ch.inserts.active() {
-                    ch.inserts.process(&mut track, self.bpm);
-                }
-                track
-            });
 
             for (b, parts) in spans.iter().enumerate() {
                 let source = if let Some(track) = &full_track {
@@ -1208,7 +1584,7 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
                 volume.set(b + 1, v);
             }
         }
-        let mut ch = Channel::new((i + 1) as u32, Generator::ALL[i]);
+        let mut ch = Channel::new((i + 1) as u32, Generator::STARTERS[i]);
         ch.inserts = if old.version < 4 {
             Chain::default()
         } else {
@@ -1264,13 +1640,16 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
             let mut pat = Pattern::new(pat_id, format!("Pattern {bank_label}"), bank, 1);
             for (i, _) in &note_lanes {
                 let ch_id = channels[*i].id;
+                let base = channels[*i].default_pitch();
                 let notes = old.lanes[*i].patterns[bank]
                     .iter()
                     .map(|n| Note {
-                        step: u16::from(n.step),
-                        pitch: n.pitch,
-                        length: u16::from(n.length),
+                        tick: u32::from(n.step) * TICKS_PER_STEP as u32,
+                        pitch: n.pitch.saturating_add(base).min(MAX_PITCH),
+                        length: u32::from(n.length) * TICKS_PER_STEP as u32,
                         velocity: n.velocity,
+                        pan: 0,
+                        slide: false,
                     })
                     .collect();
                 pat.tracks.insert(ch_id, notes);
@@ -1295,13 +1674,16 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
                 let mut pat =
                     Pattern::new(pat_id, format!("{} {}", NAMES[i], BANK_LABELS[bank]), i, 1);
                 let ch_id = channels[i].id;
+                let base = channels[i].default_pitch();
                 let notes = old.lanes[i].patterns[bank]
                     .iter()
                     .map(|n| Note {
-                        step: u16::from(n.step),
-                        pitch: n.pitch,
-                        length: u16::from(n.length),
+                        tick: u32::from(n.step) * TICKS_PER_STEP as u32,
+                        pitch: n.pitch.saturating_add(base).min(MAX_PITCH),
+                        length: u32::from(n.length) * TICKS_PER_STEP as u32,
                         velocity: n.velocity,
+                        pan: 0,
+                        slide: false,
                     })
                     .collect();
                 pat.tracks.insert(ch_id, notes);
@@ -1338,7 +1720,7 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
     }
 
     Ok(Song {
-        version: 5,
+        version: 6,
         master_inserts: if old.version < 4 {
             Chain::default()
         } else {
@@ -1365,31 +1747,40 @@ pub struct Mix {
     pub meters: Vec<Levels>,
 }
 
-pub(crate) fn tone_params(generator: Generator, pitch: u8, ch: &Channel) -> (f32, f32) {
-    let key = if generator == Generator::Bass { 36 } else { 60 };
-    let semitones = key + i32::from(pitch) + i32::from(ch.tune) - 69;
-    let omega = TAU * 440. * 2f32.powf(semitones as f32 / 12.) / RATE as f32;
-    let decay = 0.15 + f32::from(ch.decay) * 0.025;
+pub(crate) fn tone_params(pitch: f32, tune: i8, decay: u8) -> (f32, f32) {
+    let semitones = pitch + f32::from(tune) - 69.;
+    let omega = TAU * 440. * 2f32.powf(semitones / 12.) / RATE as f32;
+    let decay = 0.15 + f32::from(decay) * 0.025;
     (omega, decay)
 }
 
 #[inline]
-pub(crate) fn tone_sample(is_bass: bool, i: usize, length: usize, omega: f32, decay: f32) -> f32 {
-    let x = omega * i as f32;
+pub(crate) fn tone_sample(
+    is_bass: bool,
+    i: usize,
+    length: usize,
+    phase: f32,
+    decay: f32,
+    apply_env: bool,
+) -> f32 {
     let t = i as f32 / RATE as f32;
-    let env = (t * 180.).min(1.) * ((length - i) as f32 / 600.).min(1.) * (-t / decay).exp();
-    env * if is_bass {
-        0.55 * x.sin() + 0.17 * (x * 2.).sin()
+    let env = if apply_env {
+        (t * 180.).min(1.) * ((length.saturating_sub(i)) as f32 / 600.).min(1.) * (-t / decay).exp()
     } else {
-        0.36 * x.sin() + 0.12 * (x * 2.002).sin() + 0.06 * (x * 3.).sin()
+        (-t / decay).exp()
+    };
+    env * if is_bass {
+        0.55 * phase.sin() + 0.17 * (phase * 2.).sin()
+    } else {
+        0.36 * phase.sin() + 0.12 * (phase * 2.002).sin() + 0.06 * (phase * 3.).sin()
     }
 }
 
 fn tone(generator: Generator, pitch: u8, ch: &Channel, length: usize) -> Vec<f32> {
-    let (omega, decay) = tone_params(generator, pitch, ch);
+    let (omega, decay) = tone_params(f32::from(pitch), ch.tune, ch.decay);
     let is_bass = generator == Generator::Bass;
     (0..length)
-        .map(|i| tone_sample(is_bass, i, length, omega, decay))
+        .map(|i| tone_sample(is_bass, i, length, omega * i as f32, decay, true))
         .collect()
 }
 
