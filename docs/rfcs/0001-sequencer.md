@@ -1,5 +1,5 @@
 # RFC 0001 — A playable pattern
-Draft for review
+Implemented (PR #1)
 
 ## Motivation
 Let someone create a drum loop from silence, change the feel while listening,

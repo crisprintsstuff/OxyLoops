@@ -120,9 +120,26 @@ use the same processing as WAV export. Echoes and reverb wrap across the loop
 boundary, so exporting a song preserves its exact bar count. Version 4 stores
 insert order, settings and bypass state. Earlier projects start with empty chains.
 
-This prototype renders edits on a worker thread. Long projects can take
-longer to update during playback. Instrument lanes are fixed. Live recording,
-external plugins and MIDI devices are future work.
+This prototype processes live playback and edits in 256-frame blocks at
+48 kHz directly inside a wait-free audio callback, preserving active effect
+tails across live parameter tweaks. Instrument lanes remain fixed. Live
+recording, external plugins and MIDI devices are future work.
+
+## Audio settings and typing keyboard
+
+Open **Audio** in the top bar (or click the CPU readout in the bottom-right
+status bar) to choose an output device, pick a buffer size (`Auto`, `128`,
+`256`, `512`, `1024`, or `2048` frames) and inspect live sample rate, channel
+count, callback count, DSP CPU load and xruns. CPU % measures time spent inside
+the audio callback, separate from OS or hardware output latency. Device and
+buffer choices stay local to the session and are never saved in project files.
+
+With **Keys** enabled in the transport bar (outside text fields and modals),
+you can play the selected instrument live while stopped or during playback:
+
+- **Bass & Keys**: lower octave `Z S X D C V G B H N J M`, upper octave
+  `Q 2 W 3 E R 5 T 6 Y 7 U`.
+- **Drums (Kick–Low tom)**: `Z X C V B N`.
 
 ## Browser prototype
 
@@ -159,4 +176,4 @@ The first build needs access to the Rust package registry. The app itself makes
 no network requests. Only the source is tracked.
 
 See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arranger.md), [sampler and mixer](docs/rfcs/0003-sampler-mixer.md),
-[library and effects](docs/rfcs/0004-library-effects.md) and [contribution guide](CONTRIBUTING.md).
+[library and effects](docs/rfcs/0004-library-effects.md), [real-time engine](docs/rfcs/0005-realtime-engine.md) and [contribution guide](CONTRIBUTING.md).

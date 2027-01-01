@@ -160,7 +160,13 @@ impl Studio {
             );
             for (ch, peak) in peaks.into_iter().enumerate() {
                 let value = &mut self.meter[i][ch];
-                *value = if playing { peak.max(*value * fall) } else { 0. };
+                let active_meters =
+                    playing || !self.held_keys.is_empty() || peak > 0. || *value > 0.001;
+                *value = if active_meters {
+                    peak.max(*value * fall)
+                } else {
+                    0.
+                };
                 let db = 20. * value.max(0.001).log10();
                 let bottom = track.bottom();
                 for segment in 0..36 {

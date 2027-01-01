@@ -1,5 +1,5 @@
 # RFC 0002 — Native song editing
-Draft for discussion
+Implemented (PR #2)
 
 ## Motivation
 A single repeating beat cannot express a song. Musicians need to arrange

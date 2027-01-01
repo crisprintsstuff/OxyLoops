@@ -1,260 +1,900 @@
 use cpal::{
-    FromSample, SampleFormat, SizedSample, Stream,
+    BufferSize, FromSample, SampleFormat, SizedSample, Stream, SupportedBufferSize,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use oxyloops_engine::RATE;
-use oxyloops_song::{Levels, Song, WINDOW};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
+use oxyloops_song::{
+    LANES, Levels, Sample, Song,
+    realtime::{BLOCK, Command, LiveEngine, PreparedUpdate, UpdatePreparer},
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
-#[derive(Default)]
-struct Transport {
-    samples: Vec<f32>,
-    cursor: f64,
-    running: bool,
-    preview: Vec<[f32; 2]>,
-    meters: Vec<Levels>,
-    preview_position: f64,
-    preview_id: u64,
-    preparing: bool,
+pub const BUFFER_SIZES: [Option<u32>; 6] = [
+    None,
+    Some(128),
+    Some(256),
+    Some(512),
+    Some(1024),
+    Some(2048),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub is_default: bool,
 }
-impl Transport {
-    fn replace(&mut self, samples: Vec<f32>) -> Vec<f32> {
-        let phase = self.phase();
-        self.cursor = phase * (samples.len() / 2) as f64;
-        std::mem::replace(&mut self.samples, samples)
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub device: Option<String>,
+    pub buffer_frames: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioStats {
+    pub connected: bool,
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub buffer_label: String,
+    pub cpu_percent: f32,
+    pub xruns: u64,
+    pub callbacks: u64,
+    pub warning: Option<String>,
+}
+
+const RING_CAP: usize = 256;
+
+/// Wait-free single-producer/single-consumer command queue (UI -> audio callback).
+struct CommandRing {
+    ring: [AtomicU64; RING_CAP],
+    write: AtomicUsize,
+    read: AtomicUsize,
+}
+
+use std::sync::atomic::AtomicUsize;
+
+impl Default for CommandRing {
+    fn default() -> Self {
+        Self {
+            ring: std::array::from_fn(|_| AtomicU64::new(0)),
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+        }
     }
-    fn phase(&self) -> f64 {
-        self.cursor / (self.samples.len() / 2).max(1) as f64
+}
+
+impl CommandRing {
+    fn push(&self, cmd: Command) -> bool {
+        let w = self.write.load(Ordering::Relaxed);
+        let r = self.read.load(Ordering::Acquire);
+        if w.wrapping_sub(r) >= RING_CAP {
+            return false;
+        }
+        self.ring[w % RING_CAP].store(cmd.encode(), Ordering::Relaxed);
+        self.write.store(w.wrapping_add(1), Ordering::Release);
+        true
     }
+
+    fn pop(&self) -> Option<Command> {
+        let r = self.read.load(Ordering::Relaxed);
+        let w = self.write.load(Ordering::Acquire);
+        if r == w {
+            return None;
+        }
+        let raw = self.ring[r % RING_CAP].load(Ordering::Relaxed);
+        self.read.store(r.wrapping_add(1), Ordering::Release);
+        Command::decode(raw)
+    }
+}
+
+const MAILBOX_EMPTY: u8 = 0;
+const MAILBOX_READY: u8 = 1;
+const MAILBOX_RETURNED: u8 = 2;
+
+/// Three-state single-producer/single-consumer swap mailbox.
+/// Producer allocates new payloads and drops retired payloads off the audio thread.
+/// Audio callback only calls `try_lock` when `state == MAILBOX_READY`.
+struct Mailbox<T> {
+    state: AtomicU8,
+    slot: Mutex<Option<Box<T>>>,
+}
+
+impl<T> Default for Mailbox<T> {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(MAILBOX_EMPTY),
+            slot: Mutex::new(None),
+        }
+    }
+}
+
+impl<T> Mailbox<T> {
+    fn is_empty(&self) -> bool {
+        self.state.load(Ordering::Acquire) == MAILBOX_EMPTY
+    }
+
+    fn reclaim_returned(&self) -> Option<Box<T>> {
+        if self.state.load(Ordering::Acquire) != MAILBOX_RETURNED {
+            return None;
+        }
+        let mut guard = self.slot.lock().unwrap();
+        let item = guard.take();
+        self.state.store(MAILBOX_EMPTY, Ordering::Release);
+        item
+    }
+
+    fn try_post(&self, item: Box<T>) -> Result<(), Box<T>> {
+        if self.state.load(Ordering::Acquire) != MAILBOX_EMPTY {
+            return Err(item);
+        }
+        let mut guard = self.slot.lock().unwrap();
+        *guard = Some(item);
+        self.state.store(MAILBOX_READY, Ordering::Release);
+        Ok(())
+    }
+
+    fn try_consume(&self, f: impl FnOnce(&mut T)) -> bool {
+        if self.state.load(Ordering::Acquire) != MAILBOX_READY {
+            return false;
+        }
+        let Ok(mut guard) = self.slot.try_lock() else {
+            return false;
+        };
+        if self.state.load(Ordering::Acquire) != MAILBOX_READY {
+            return false;
+        }
+        let Some(item) = guard.as_deref_mut() else {
+            return false;
+        };
+        f(item);
+        self.state.store(MAILBOX_RETURNED, Ordering::Release);
+        true
+    }
+}
+
+struct Telemetry {
+    playing: AtomicBool,
+    cursor_frames: AtomicU64,
+    loop_frames: AtomicU64,
+    preview_active: AtomicBool,
+    preview_phase_bits: AtomicU32,
+    meters: [[AtomicU32; 2]; LANES + 1],
+    cpu_permille: AtomicU32,
+    xruns: AtomicU64,
+    callbacks: AtomicU64,
+    stream_error: AtomicBool,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            cursor_frames: AtomicU64::new(0),
+            loop_frames: AtomicU64::new(0),
+            preview_active: AtomicBool::new(false),
+            preview_phase_bits: AtomicU32::new(0),
+            meters: std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
+            cpu_permille: AtomicU32::new(0),
+            xruns: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            stream_error: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Telemetry {
+    fn record_meters(&self, levels: &Levels) {
+        for (bus, pair) in levels.iter().enumerate() {
+            for (ch, &val) in pair.iter().enumerate() {
+                if val.is_finite() && val > 0. {
+                    self.meters[bus][ch].fetch_max(val.to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn take_meters(&self) -> Levels {
+        std::array::from_fn(|bus| {
+            std::array::from_fn(|ch| {
+                f32::from_bits(self.meters[bus][ch].swap(0, Ordering::Relaxed))
+            })
+        })
+    }
+}
+
+struct StreamShared {
+    commands: CommandRing,
+    updates: Mailbox<PreparedUpdate>,
+    previews: Mailbox<Option<Sample>>,
+    telemetry: Telemetry,
+}
+
+/// Zero-allocation audio callback wrapper around `LiveEngine` with linear resampling.
+struct StreamRenderer {
+    engine: LiveEngine,
+    block: [[f32; 2]; BLOCK],
+    prev: [f32; 2],
+    avail: usize,
+    index: usize,
+    frac: f64,
+    primed: bool,
+    ratio: f64,
+}
+
+impl StreamRenderer {
+    fn new(engine: LiveEngine, device_rate: u32) -> Self {
+        Self {
+            engine,
+            block: [[0.; 2]; BLOCK],
+            prev: [0.; 2],
+            avail: 0,
+            index: 0,
+            frac: 0.,
+            primed: false,
+            ratio: RATE as f64 / f64::from(device_rate.max(1)),
+        }
+    }
+
+    fn write_frame<T: SizedSample + FromSample<f32>>(dst: &mut [T], sample: [f32; 2]) {
+        if dst.len() == 1 {
+            dst[0] = T::from_sample((sample[0] + sample[1]) * 0.5);
+        } else {
+            dst[0] = T::from_sample(sample[0]);
+            dst[1] = T::from_sample(sample[1]);
+            dst[2..].fill(T::EQUILIBRIUM);
+        }
+    }
+
     fn fill<T: SizedSample + FromSample<f32>>(
         &mut self,
         out: &mut [T],
         channels: usize,
-        ratio: f64,
-    ) {
-        let len = self.samples.len() / 2;
-        if !self.running || len == 0 {
-            for frame in out.chunks_exact_mut(channels) {
-                let sample = self
-                    .preview
-                    .get(self.preview_position as usize)
-                    .copied()
-                    .unwrap_or_default();
-                if channels == 1 {
-                    frame[0] = T::from_sample((sample[0] + sample[1]) * 0.275)
-                } else {
-                    frame[0] = T::from_sample(sample[0] * 0.55);
-                    frame[1] = T::from_sample(sample[1] * 0.55);
-                    frame[2..].fill(T::EQUILIBRIUM);
+    ) -> oxyloops_song::realtime::BlockReport {
+        let mut merged = Levels::default();
+        let mut last = oxyloops_song::realtime::BlockReport {
+            meters: merged,
+            cursor: 0,
+            loop_len: self.engine.loop_len(),
+            playing: self.engine.playing(),
+            preview_phase: None,
+        };
+        if channels == 0 || out.is_empty() {
+            return last;
+        }
+        let merge = |dst: &mut Levels, src: &Levels| {
+            for bus in 0..=LANES {
+                for ch in 0..2 {
+                    dst[bus][ch] = dst[bus][ch].max(src[bus][ch]);
                 }
-                self.preview_position += ratio;
             }
-            return;
-        }
-        for frame in out.chunks_exact_mut(channels) {
-            let i = self.cursor as usize;
-            let j = (i + 1) % len;
-            let frac = self.cursor.fract() as f32;
-            let sample = |ch: usize| {
-                self.samples[2 * i + ch] * (1. - frac) + self.samples[2 * j + ch] * frac
-            };
-            if channels == 1 {
-                frame[0] = T::from_sample((sample(0) + sample(1)) * 0.5)
-            } else {
-                frame[0] = T::from_sample(sample(0));
-                frame[1] = T::from_sample(sample(1));
-                frame[2..].fill(T::EQUILIBRIUM);
+        };
+
+        if (self.ratio - 1.0).abs() < 1e-9 {
+            for chunk in out.chunks_mut(channels * BLOCK) {
+                let n = chunk.len() / channels;
+                let report = self.engine.render_block(&mut self.block[..n]);
+                merge(&mut merged, &report.meters);
+                last = report;
+                for (dst, &sample) in chunk.chunks_exact_mut(channels).zip(&self.block[..n]) {
+                    Self::write_frame(dst, sample);
+                }
             }
-            self.cursor = (self.cursor + ratio) % len as f64;
+            last.meters = merged;
+            return last;
         }
+
+        if !self.primed {
+            let report = self.engine.render_block(&mut self.block);
+            merge(&mut merged, &report.meters);
+            last = report;
+            self.prev = self.block[0];
+            self.index = 1;
+            self.avail = BLOCK;
+            self.frac = 0.;
+            self.primed = true;
+        }
+
+        for dst in out.chunks_exact_mut(channels) {
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                self.prev = self.block[self.index];
+                self.index += 1;
+                if self.index >= self.avail {
+                    let report = self.engine.render_block(&mut self.block);
+                    merge(&mut merged, &report.meters);
+                    last = report;
+                    self.index = 0;
+                    self.avail = BLOCK;
+                }
+            }
+            let cur = self.block[self.index];
+            let t = self.frac as f32;
+            let sample = [
+                self.prev[0] * (1. - t) + cur[0] * t,
+                self.prev[1] * (1. - t) + cur[1] * t,
+            ];
+            Self::write_frame(dst, sample);
+            self.frac += self.ratio;
+        }
+
+        last.meters = merged;
+        last
     }
 }
 
-type Shared = Arc<Mutex<Transport>>;
-fn stream<T: SizedSample + FromSample<f32>>(
+fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    state: Shared,
-    error: Arc<AtomicBool>,
+    shared: Arc<StreamShared>,
+    initial_song: Song,
+    initial_mode: (bool, usize),
 ) -> Result<Stream, cpal::BuildStreamError> {
     let channels = config.channels as usize;
-    let ratio = RATE as f64 / config.sample_rate.0 as f64;
+    let device_rate = config.sample_rate.0;
+    let mut engine = LiveEngine::new(initial_song);
+    engine.apply_command(Command::SetMode {
+        pattern_mode: initial_mode.0,
+        bank: initial_mode.1 as u8,
+    });
+    let mut renderer = StreamRenderer::new(engine, device_rate);
+    let err_shared = shared.clone();
     device.build_output_stream(
         config,
         move |out: &mut [T], _| {
-            // No blocking, allocation, synthesis or buffer destruction on this thread.
-            if let Ok(mut s) = state.try_lock() {
-                s.fill(out, channels, ratio)
-            } else {
-                out.fill(T::EQUILIBRIUM)
+            let t0 = Instant::now();
+            while let Some(cmd) = shared.commands.pop() {
+                renderer.engine.apply_command(cmd);
             }
+            shared
+                .updates
+                .try_consume(|update| renderer.engine.apply_update(update));
+            shared
+                .previews
+                .try_consume(|sample| renderer.engine.set_dry_sample(sample));
+
+            let report = renderer.fill(out, channels);
+            shared.telemetry.record_meters(&report.meters);
+            shared
+                .telemetry
+                .playing
+                .store(report.playing, Ordering::Relaxed);
+            shared
+                .telemetry
+                .cursor_frames
+                .store(report.cursor as u64, Ordering::Relaxed);
+            shared
+                .telemetry
+                .loop_frames
+                .store(report.loop_len as u64, Ordering::Relaxed);
+            if let Some(phase) = report.preview_phase {
+                shared
+                    .telemetry
+                    .preview_phase_bits
+                    .store(phase.to_bits(), Ordering::Relaxed);
+                shared
+                    .telemetry
+                    .preview_active
+                    .store(true, Ordering::Relaxed);
+            } else {
+                shared
+                    .telemetry
+                    .preview_active
+                    .store(false, Ordering::Relaxed);
+            }
+
+            let frames = (out.len() / channels.max(1)) as f64;
+            let budget_us = frames * 1e6 / f64::from(device_rate.max(1));
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+            if budget_us > 0. {
+                let inst = (elapsed_us * 1000. / budget_us).min(100_000.) as u32;
+                let prev = shared.telemetry.cpu_permille.load(Ordering::Relaxed);
+                let next = if prev == 0 {
+                    inst
+                } else {
+                    (prev * 7 + inst * 3) / 10
+                };
+                shared.telemetry.cpu_permille.store(next, Ordering::Relaxed);
+                if elapsed_us > budget_us {
+                    shared.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            shared.telemetry.callbacks.fetch_add(1, Ordering::Relaxed);
         },
-        move |_| error.store(true, Ordering::Relaxed),
+        move |_| {
+            err_shared
+                .telemetry
+                .stream_error
+                .store(true, Ordering::Relaxed);
+        },
         None,
     )
 }
 
-fn connect(state: Shared, error: Arc<AtomicBool>) -> Option<Stream> {
-    let device = cpal::default_host().default_output_device()?;
-    let supported = device.default_output_config().ok()?;
-    let cfg = supported.config();
-    let out = match supported.sample_format() {
-        SampleFormat::F32 => stream::<f32>(&device, &cfg, state, error),
-        SampleFormat::I16 => stream::<i16>(&device, &cfg, state, error),
-        SampleFormat::U16 => stream::<u16>(&device, &cfg, state, error),
-        SampleFormat::I32 => stream::<i32>(&device, &cfg, state, error),
-        _ => return None,
+enum WorkerJob {
+    Song(Box<Song>),
+    Preview(Option<Sample>),
+}
+
+struct StreamSession {
+    _stream: Stream,
+    shared: Arc<StreamShared>,
+    jobs: Option<mpsc::Sender<WorkerJob>>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    device_name: String,
+    sample_rate: u32,
+    channels: u16,
+    buffer_label: String,
+    warning: Option<String>,
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        // Drop sender first so `recv_timeout` wakes immediately instead of waiting 50 ms.
+        self.jobs.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
-    .ok()?;
-    out.play().ok()?;
-    Some(out)
+}
+
+fn select_device(requested: Option<&str>) -> Result<(cpal::Device, String), String> {
+    let host = cpal::default_host();
+    if let Some(target) = requested {
+        let devices = host.output_devices().map_err(|e| e.to_string())?;
+        for device in devices {
+            if let Ok(name) = device.name()
+                && name == target
+            {
+                return Ok((device, name));
+            }
+        }
+        return Err(format!("Output device \"{target}\" is unavailable"));
+    }
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No default output device".to_string())?;
+    let name = device.name().unwrap_or_else(|_| "Default output".into());
+    Ok((device, name))
+}
+
+fn resolve_buffer_size(
+    supported: &SupportedBufferSize,
+    requested: Option<u32>,
+) -> (BufferSize, String, Option<String>) {
+    let Some(frames) = requested else {
+        return (BufferSize::Default, "Auto".into(), None);
+    };
+    match supported {
+        SupportedBufferSize::Range { min, max } if frames >= *min && frames <= *max => {
+            (BufferSize::Fixed(frames), format!("{frames} fr"), None)
+        }
+        SupportedBufferSize::Range { min, max } => (
+            BufferSize::Default,
+            "Auto".into(),
+            Some(format!(
+                "Requested {frames} frames outside device range {min}–{max}; using Auto."
+            )),
+        ),
+        SupportedBufferSize::Unknown => (
+            BufferSize::Fixed(frames),
+            format!("{frames} fr"),
+            Some(format!(
+                "Device did not report supported buffer sizes; attempting {frames} frames."
+            )),
+        ),
+    }
+}
+
+fn open_session(
+    config: &AudioConfig,
+    initial_song: &Song,
+    initial_mode: (bool, usize),
+) -> Result<StreamSession, String> {
+    let (device, device_name) = select_device(config.device.as_deref())?;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let format = supported.sample_format();
+    let (buffer_size, mut buffer_label, mut warning) =
+        resolve_buffer_size(supported.buffer_size(), config.buffer_frames);
+
+    let mut cfg = supported.config();
+    cfg.buffer_size = buffer_size;
+    let shared = Arc::new(StreamShared {
+        commands: CommandRing::default(),
+        updates: Mailbox::default(),
+        previews: Mailbox::default(),
+        telemetry: Telemetry::default(),
+    });
+    let build = |cfg: &cpal::StreamConfig| match format {
+        SampleFormat::F32 => build_stream::<f32>(
+            &device,
+            cfg,
+            shared.clone(),
+            initial_song.clone(),
+            initial_mode,
+        ),
+        SampleFormat::I16 => build_stream::<i16>(
+            &device,
+            cfg,
+            shared.clone(),
+            initial_song.clone(),
+            initial_mode,
+        ),
+        SampleFormat::U16 => build_stream::<u16>(
+            &device,
+            cfg,
+            shared.clone(),
+            initial_song.clone(),
+            initial_mode,
+        ),
+        SampleFormat::I32 => build_stream::<i32>(
+            &device,
+            cfg,
+            shared.clone(),
+            initial_song.clone(),
+            initial_mode,
+        ),
+        other => Err(cpal::BuildStreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: format!("Unsupported sample format: {other:?}"),
+            },
+        }),
+    };
+
+    let stream = match build(&cfg) {
+        Ok(s) => s,
+        Err(_) if !matches!(cfg.buffer_size, BufferSize::Default) => {
+            cfg.buffer_size = BufferSize::Default;
+            buffer_label = "Auto".into();
+            warning = Some(format!(
+                "Fixed buffer size {} rejected by backend; using Auto.",
+                config.buffer_frames.unwrap_or(0)
+            ));
+            build(&cfg).map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    stream.play().map_err(|e| e.to_string())?;
+
+    let (jobs, rx) = mpsc::channel::<WorkerJob>();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = shutdown.clone();
+    let worker_shared = shared.clone();
+    let mut preparer = UpdatePreparer::new(initial_song);
+    let mut pending_song: Option<Song> = None;
+    let mut pending_preview: Option<Option<Sample>> = None;
+    let worker = std::thread::spawn(move || {
+        let store = |job: WorkerJob,
+                     pending_song: &mut Option<Song>,
+                     pending_preview: &mut Option<Option<Sample>>| match job {
+            WorkerJob::Song(song) => *pending_song = Some(*song),
+            WorkerJob::Preview(sample) => *pending_preview = Some(sample),
+        };
+        while !worker_shutdown.load(Ordering::Relaxed) {
+            if let Some(returned) = worker_shared.updates.reclaim_returned() {
+                preparer.confirm(returned.applied_kinds);
+                drop(returned);
+            }
+            if let Some(returned) = worker_shared.previews.reclaim_returned() {
+                drop(returned);
+            }
+            if worker_shared.updates.is_empty()
+                && let Some(song) = pending_song.take()
+            {
+                let prepared = Box::new(preparer.prepare(song));
+                if let Err(unsent) = worker_shared.updates.try_post(prepared) {
+                    pending_song = Some(unsent.song);
+                }
+            }
+            if worker_shared.previews.is_empty()
+                && let Some(sample) = pending_preview.take()
+                && let Err(unsent) = worker_shared.previews.try_post(Box::new(sample))
+            {
+                pending_preview = Some(*unsent);
+            }
+            let busy = pending_song.is_some()
+                || pending_preview.is_some()
+                || !worker_shared.updates.is_empty()
+                || !worker_shared.previews.is_empty();
+            let timeout = Duration::from_millis(if busy { 4 } else { 50 });
+            match rx.recv_timeout(timeout) {
+                Ok(first) => {
+                    store(first, &mut pending_song, &mut pending_preview);
+                    for next in rx.try_iter() {
+                        store(next, &mut pending_song, &mut pending_preview);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    Ok(StreamSession {
+        _stream: stream,
+        shared,
+        jobs: Some(jobs),
+        shutdown,
+        worker: Some(worker),
+        device_name,
+        sample_rate: cfg.sample_rate.0,
+        channels: cfg.channels,
+        buffer_label,
+        warning,
+    })
 }
 
 pub struct Audio {
-    device: Option<Stream>,
-    failed: Arc<AtomicBool>,
-    state: Shared,
-    auditions: mpsc::Sender<(u64, Song, usize, u8)>,
-    jobs: mpsc::Sender<(Song, Option<usize>)>,
+    session: Option<StreamSession>,
+    config: AudioConfig,
 }
+
 impl Audio {
-    pub fn new(enabled: bool) -> Self {
-        let state = Shared::default();
-        let failed = Arc::new(AtomicBool::new(false));
-        let device = if enabled {
-            connect(state.clone(), failed.clone())
-        } else {
-            None
+    pub fn list_devices() -> Vec<DeviceInfo> {
+        let host = cpal::default_host();
+        let default_name = host.default_output_device().and_then(|d| d.name().ok());
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
         };
-        let (jobs, rx) = mpsc::channel::<(Song, Option<usize>)>();
-        let shared = state.clone();
-        std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let (song, bank) = rx.try_iter().last().unwrap_or(job);
-                let mix = song.mix(bank);
-                let mut state = shared.lock().unwrap();
-                let old = (
-                    state.replace(mix.samples),
-                    std::mem::replace(&mut state.meters, mix.meters),
-                );
-                drop(state);
-                drop(old);
+        let mut out = Vec::new();
+        for device in devices {
+            if let Ok(name) = device.name() {
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                out.push(DeviceInfo { name, is_default });
             }
-        });
-        // Auditions must not queue behind a long arrangement render.
-        let (auditions, rx) = mpsc::channel::<(u64, Song, usize, u8)>();
-        let shared = state.clone();
-        std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let (id, song, index, pitch) = rx.try_iter().last().unwrap_or(job);
-                let samples = song.preview(index, pitch);
-                let mut t = shared.lock().unwrap();
-                if t.preview_id == id {
-                    t.preparing = false;
-                    t.preview_position = 0.;
-                    let old = std::mem::replace(&mut t.preview, samples);
-                    drop(t);
-                    drop(old);
-                }
-            }
-        });
-        Self {
-            auditions,
-            device,
-            failed,
-            state,
-            jobs,
         }
+        out
     }
+
+    pub fn new(enabled: bool, initial_song: &Song) -> Self {
+        let config = AudioConfig::default();
+        let session = enabled
+            .then(|| open_session(&config, initial_song, (false, 0)).ok())
+            .flatten();
+        Self { session, config }
+    }
+
+    pub fn reconnect(
+        &mut self,
+        config: AudioConfig,
+        song: &Song,
+        bank: Option<usize>,
+    ) -> Result<(), String> {
+        let old = self.session.take();
+        drop(old);
+        let mode = (bank.is_some(), bank.unwrap_or(0));
+        let session = open_session(&config, song, mode)?;
+        self.config = config;
+        self.session = Some(session);
+        Ok(())
+    }
+
     pub fn connected(&self) -> bool {
-        self.device.is_some() && !self.failed.load(Ordering::Relaxed)
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.shared.telemetry.stream_error.load(Ordering::Relaxed))
     }
+
+    pub fn stats(&self) -> AudioStats {
+        let Some(s) = &self.session else {
+            return AudioStats::default();
+        };
+        let t = &s.shared.telemetry;
+        AudioStats {
+            connected: !t.stream_error.load(Ordering::Relaxed),
+            device_name: s.device_name.clone(),
+            sample_rate: s.sample_rate,
+            channels: s.channels,
+            buffer_label: s.buffer_label.clone(),
+            cpu_percent: t.cpu_permille.load(Ordering::Relaxed) as f32 * 0.1,
+            xruns: t.xruns.load(Ordering::Relaxed),
+            callbacks: t.callbacks.load(Ordering::Relaxed),
+            warning: s.warning.clone(),
+        }
+    }
+
+    pub fn reset_xruns(&self) {
+        if let Some(s) = &self.session {
+            s.shared.telemetry.xruns.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn send(&self, cmd: Command) {
+        if let Some(s) = &self.session {
+            let _ = s.shared.commands.push(cmd);
+        }
+    }
+
     pub fn refresh(&self, song: &Song, bank: Option<usize>) {
-        if self.connected() {
-            let _ = self.jobs.send((song.clone(), bank));
+        if let Some(s) = &self.session
+            && let Some(jobs) = &s.jobs
+        {
+            let _ = jobs.send(WorkerJob::Song(Box::new(song.clone())));
+            self.set_mode(bank.is_some(), bank.unwrap_or(0));
         }
     }
+
+    pub fn set_mode(&self, pattern_mode: bool, bank: usize) {
+        self.send(Command::SetMode {
+            pattern_mode,
+            bank: bank.min(3) as u8,
+        });
+    }
+
     pub fn audition(&self, song: &Song, lane: usize, pitch: u8) {
-        if self.connected() && !self.status().0 {
-            let mut state = self.state.lock().unwrap();
-            state.preview_id += 1;
-            state.preparing = true;
-            let id = state.preview_id;
-            drop(state);
-            let _ = self.auditions.send((id, song.clone(), lane, pitch));
+        if let Some(s) = &self.session
+            && let Some(jobs) = &s.jobs
+        {
+            let _ = jobs.send(WorkerJob::Song(Box::new(song.clone())));
+            self.send(Command::LiveNoteOn {
+                lane: lane.min(LANES - 1) as u8,
+                pitch: pitch.min(23),
+                velocity: 100,
+                dry: true,
+            });
         }
     }
+
+    pub fn audition_live(&self, lane: usize, pitch: u8, velocity: u8) {
+        self.send(Command::AuditionNote {
+            lane: lane.min(LANES - 1) as u8,
+            pitch: pitch.min(23),
+            velocity: velocity.min(100),
+        });
+    }
+
+    pub fn audition_sample(&self, sample: Sample) {
+        if let Some(s) = &self.session
+            && let Some(jobs) = &s.jobs
+        {
+            let _ = jobs.send(WorkerJob::Preview(Some(sample)));
+        }
+    }
+
+    pub fn live_note_on(&self, lane: usize, pitch: u8, velocity: u8) {
+        self.send(Command::LiveNoteOn {
+            lane: lane.min(LANES - 1) as u8,
+            pitch: pitch.min(23),
+            velocity: velocity.min(100),
+            dry: false,
+        });
+    }
+
+    pub fn live_note_off(&self, lane: usize, pitch: u8) {
+        self.send(Command::LiveNoteOff {
+            lane: lane.min(LANES - 1) as u8,
+            pitch: pitch.min(23),
+        });
+    }
+
+    pub fn release_live_notes(&self) {
+        self.send(Command::ReleaseAllLive);
+    }
+
     pub fn toggle(&self) {
-        if self.connected() {
-            let mut state = self.state.lock().unwrap();
-            state.running = !state.running;
-            state.preview_id += 1;
-            state.preparing = false;
-            state.preview_position = state.preview.len() as f64;
-        }
+        let playing = self.status().0;
+        self.send(Command::SetPlaying(!playing));
     }
+
     pub fn status(&self) -> (bool, f32) {
-        let s = self.state.lock().unwrap();
-        (s.running && self.connected(), s.phase() as f32)
+        let Some(s) = &self.session else {
+            return (false, 0.);
+        };
+        let t = &s.shared.telemetry;
+        let running = t.playing.load(Ordering::Relaxed) && self.connected();
+        let len = t.loop_frames.load(Ordering::Relaxed).max(1) as f64;
+        let cursor = t.cursor_frames.load(Ordering::Relaxed) as f64;
+        (running, (cursor / len).clamp(0., 0.999_999) as f32)
     }
+
     pub fn levels(&self) -> Levels {
-        let s = self.state.lock().unwrap();
-        if !s.running {
+        let Some(s) = &self.session else {
             return Levels::default();
-        }
-        s.meters
-            .get(s.cursor as usize / WINDOW)
-            .copied()
-            .unwrap_or_default()
+        };
+        s.shared.telemetry.take_meters()
     }
+
     pub fn preview_phase(&self) -> Option<f32> {
-        let s = self.state.lock().unwrap();
-        if s.preparing {
-            return Some(0.);
-        }
-        if !s.running && s.preview_position < s.preview.len() as f64 {
-            Some((s.preview_position / s.preview.len() as f64) as f32)
-        } else {
-            None
-        }
+        let s = self.session.as_ref()?;
+        let t = &s.shared.telemetry;
+        t.preview_active
+            .load(Ordering::Relaxed)
+            .then(|| f32::from_bits(t.preview_phase_bits.load(Ordering::Relaxed)))
     }
+
     pub fn seek(&self, phase: f32) {
-        let mut s = self.state.lock().unwrap();
-        s.cursor = f64::from(phase.clamp(0., 0.999999)) * (s.samples.len() / 2) as f64;
+        self.send(Command::SeekPhase(phase));
     }
+
     pub fn stop(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.running = false;
-        s.preview_id += 1;
-        s.preparing = false;
-        s.preview_position = s.preview.len() as f64;
-        s.cursor = 0.;
+        self.send(Command::Stop);
+        self.send(Command::StopDryPreview);
+        if let Some(s) = &self.session
+            && let Some(jobs) = &s.jobs
+        {
+            let _ = jobs.send(WorkerJob::Preview(None));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn device_conversion_and_loop() {
-        let mut s = Transport {
-            samples: vec![1., -1., 0., 0.],
-            running: true,
-            cursor: 0.,
-            ..Default::default()
-        };
-        let mut out = [0f32; 10];
-        s.fill(&mut out, 2, 0.5);
-        assert_eq!(out, [1., -1., 0.5, -0.5, 0., 0., 0.5, -0.5, 1., -1.]);
-        s.replace(vec![0.; 8]);
-        assert_eq!(s.cursor, 1.);
-        s.running = false;
-        s.fill(&mut out, 1, 1.);
-        assert_eq!(out, [0.; 10]);
+    fn command_ring_wraps_and_rejects_when_full() {
+        let ring = CommandRing::default();
+        assert_eq!(ring.pop(), None);
+        for i in 0..RING_CAP {
+            assert!(ring.push(Command::SetPlaying(i % 2 == 0)));
+        }
+        assert!(!ring.push(Command::Stop));
+        for i in 0..RING_CAP {
+            assert_eq!(ring.pop(), Some(Command::SetPlaying(i % 2 == 0)));
+        }
+        assert_eq!(ring.pop(), None);
+        assert!(ring.push(Command::Stop));
+        assert_eq!(ring.pop(), Some(Command::Stop));
+    }
+
+    #[test]
+    fn mailbox_swap_and_reclaim() {
+        let box_ = Mailbox::<u32>::default();
+        assert!(box_.is_empty());
+        assert!(box_.reclaim_returned().is_none());
+        assert!(!box_.try_consume(|_| {}));
+
+        assert!(box_.try_post(Box::new(11)).is_ok());
+        assert!(!box_.is_empty());
+        assert!(box_.try_post(Box::new(22)).is_err());
+        assert!(box_.reclaim_returned().is_none());
+
+        let mut seen = 0;
+        assert!(box_.try_consume(|v| {
+            seen = *v;
+            *v = 99;
+        }));
+        assert_eq!(seen, 11);
+        assert!(!box_.try_consume(|_| {}));
+        assert!(box_.try_post(Box::new(33)).is_err());
+
+        let returned = box_.reclaim_returned().unwrap();
+        assert_eq!(*returned, 99);
+        assert!(box_.is_empty());
+        assert!(box_.try_post(Box::new(44)).is_ok());
+    }
+
+    #[test]
+    fn renderer_handles_48k_44k_96k_mono_and_stereo() {
+        let mut song = Song::default();
+        song.lanes[0].sample =
+            Some(Sample::from_wav("tone.wav".into(), &oxyloops_engine::wav(&[0.5; 2048])).unwrap());
+        song.lanes[0].patterns[0].push(oxyloops_song::Note {
+            step: 0,
+            pitch: 0,
+            length: 1,
+            velocity: 100,
+        });
+        for (rate, channels) in [(48_000, 2), (48_000, 1), (44_100, 2), (96_000, 2)] {
+            let mut engine = LiveEngine::new(song.clone());
+            engine.apply_command(Command::SetPlaying(true));
+            let mut renderer = StreamRenderer::new(engine, rate);
+            let mut out = vec![0f32; 512 * channels];
+            let report = renderer.fill(&mut out, channels);
+            assert!(out.iter().any(|s| s.abs() > 0.05), "{rate}Hz {channels}ch");
+            assert!(out.iter().all(|s| s.is_finite()));
+            assert!(report.playing);
+            assert!(report.cursor > 0);
+        }
     }
 }
 
@@ -262,16 +902,26 @@ mod tests {
 #[test]
 #[ignore = "requires a configured audio output"]
 fn device_smoke_test() {
-    use std::time::{Duration, Instant};
-    let output = Audio::new(true);
+    let mut song = Song::default();
+    song.lanes[0].patterns[0].push(oxyloops_song::Note {
+        step: 0,
+        pitch: 0,
+        length: 1,
+        velocity: 80,
+    });
+    let output = Audio::new(true, &song);
     assert!(output.connected(), "No supported device");
-    output.refresh(&Song::default(), None);
     output.toggle();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while output.status().1 == 0. {
+    while output.stats().callbacks == 0 || output.status().1 == 0. {
         assert!(Instant::now() < deadline, "No callback progress");
         std::thread::sleep(Duration::from_millis(5));
     }
     output.stop();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while output.status().0 {
+        assert!(Instant::now() < deadline, "Transport did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(output.status(), (false, 0.));
 }
