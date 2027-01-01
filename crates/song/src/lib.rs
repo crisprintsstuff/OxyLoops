@@ -1,4 +1,4 @@
-//! Device-independent version 6 song document and stereo renderer.
+//! Device-independent version 7 song document and stereo renderer.
 use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,18 +18,68 @@ pub const LANES: usize = 8;
 pub const BARS: usize = 32;
 pub const BANKS: usize = 4;
 pub const MAX_CHANNELS: usize = 32;
+pub const MAX_MIXER_TRACKS: usize = 32;
+pub const MAX_SENDS: usize = 8;
+pub const MAX_FADER: u8 = 125;
+pub const MAX_AUTO_CLIPS: usize = 256;
+pub const MAX_AUTO_POINTS: usize = 256;
 pub const MAX_PATTERNS: usize = 64;
 pub const MAX_PATTERN_BARS: usize = 16;
 pub const MAX_PLAYLIST_TRACKS: usize = 32;
 pub const MAX_SONG_BARS: usize = 256;
 pub const MAX_CLIPS: usize = 1024;
-pub const MASTER_METER: usize = MAX_CHANNELS;
+pub const MASTER_METER: usize = MAX_MIXER_TRACKS;
 pub const TICKS_PER_STEP: usize = 12;
 pub const TICKS_PER_BAR: usize = STEPS * TICKS_PER_STEP;
 pub const MAX_PITCH: u8 = 127;
 pub const ROOT_PITCH: u8 = 60;
 pub const BASS_ROOT_PITCH: u8 = 36;
 pub const MAX_CHOKE_GROUP: u8 = 16;
+
+#[inline]
+pub fn fader_to_gain(level: u8) -> f32 {
+    if level <= 100 {
+        f32::from(level) * 0.01
+    } else {
+        let extra = f32::from(level.min(MAX_FADER) - 100);
+        10f32.powf(extra * 0.24 / 20.)
+    }
+}
+
+#[inline]
+pub fn normalized_to_fader_gain(norm: f32) -> f32 {
+    let scaled = norm.clamp(0., 1.) * f32::from(MAX_FADER);
+    if scaled <= 100. {
+        scaled * 0.01
+    } else {
+        10f32.powf((scaled - 100.) * 0.24 / 20.)
+    }
+}
+
+#[inline]
+pub fn gain_to_db(gain: f32) -> f32 {
+    if gain <= 1e-5 {
+        f32::NEG_INFINITY
+    } else {
+        20. * gain.log10()
+    }
+}
+
+pub fn format_db(level: u8) -> String {
+    if level == 0 {
+        "-inf".into()
+    } else if level == 100 {
+        "0.0 dB".into()
+    } else {
+        let db = gain_to_db(fader_to_gain(level));
+        if db > 0. {
+            format!("+{db:.1} dB")
+        } else {
+            format!("{db:.1} dB")
+        }
+    }
+}
+
 pub const NAMES: [&str; LANES] = [
     "Kick",
     "Snare",
@@ -191,14 +241,213 @@ impl VolumeCurve {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SendRoute {
+    pub to_track: u32,
+    pub amount: u8,
+    #[serde(default)]
+    pub sidechain: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct MixerTrack {
+    pub id: u32,
+    pub name: String,
+    pub color: usize,
+    #[serde(default)]
+    pub inserts: Chain,
+    pub level: u8,
+    pub pan: i8,
+    pub mute: bool,
+    pub solo: bool,
+    #[serde(default = "default_true")]
+    pub to_master: bool,
+    #[serde(default)]
+    pub sends: Vec<SendRoute>,
+}
+
+impl MixerTrack {
+    pub fn new(id: u32, name: String, color: usize) -> Self {
+        Self {
+            id,
+            name,
+            color: color % 8,
+            inserts: Chain::default(),
+            level: 80,
+            pan: 0,
+            mute: false,
+            solo: false,
+            to_master: true,
+            sends: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationTarget {
+    ChannelLevel { channel_id: u32 },
+    ChannelPan { channel_id: u32 },
+    SynthCutoff { channel_id: u32 },
+    SynthResonance { channel_id: u32 },
+    TrackLevel { track_id: u32 },
+    TrackPan { track_id: u32 },
+    TrackSend { track_id: u32, to_track: u32 },
+    InsertParam { track_id: u32, slot: u8, param: u8 },
+    MasterLevel,
+}
+
+impl AutomationTarget {
+    pub fn label(&self, song: &Song) -> String {
+        let ch_name = |id: u32| {
+            song.channels
+                .iter()
+                .find(|c| c.id == id)
+                .map_or("Channel", |c| c.name.as_str())
+        };
+        let trk_name = |id: u32| {
+            song.mixer_tracks
+                .iter()
+                .find(|t| t.id == id)
+                .map_or("Track", |t| t.name.as_str())
+        };
+        match *self {
+            Self::ChannelLevel { channel_id } => format!("{} Vol", ch_name(channel_id)),
+            Self::ChannelPan { channel_id } => format!("{} Pan", ch_name(channel_id)),
+            Self::SynthCutoff { channel_id } => format!("{} Cutoff", ch_name(channel_id)),
+            Self::SynthResonance { channel_id } => format!("{} Res", ch_name(channel_id)),
+            Self::TrackLevel { track_id } => format!("{} Vol", trk_name(track_id)),
+            Self::TrackPan { track_id } => format!("{} Pan", trk_name(track_id)),
+            Self::TrackSend { track_id, to_track } => {
+                format!("{} -> {}", trk_name(track_id), trk_name(to_track))
+            }
+            Self::InsertParam {
+                track_id,
+                slot,
+                param,
+            } => {
+                let p_name = song
+                    .mixer_tracks
+                    .iter()
+                    .find(|t| t.id == track_id)
+                    .and_then(|t| t.inserts.slots.get(usize::from(slot)))
+                    .and_then(|s| {
+                        effects::automatable_params(s.effect)
+                            .iter()
+                            .find(|&&(p, _)| p == param)
+                            .map(|&(_, label)| label)
+                    })
+                    .unwrap_or("Param");
+                format!("{} S{} {p_name}", trk_name(track_id), slot + 1)
+            }
+            Self::MasterLevel => "Master Vol".into(),
+        }
+    }
+
+    fn uses_channel(&self, id: u32) -> bool {
+        matches!(
+            *self,
+            Self::ChannelLevel { channel_id }
+                | Self::ChannelPan { channel_id }
+                | Self::SynthCutoff { channel_id }
+                | Self::SynthResonance { channel_id }
+                if channel_id == id
+        )
+    }
+
+    fn uses_track(&self, id: u32) -> bool {
+        matches!(
+            *self,
+            Self::TrackLevel { track_id }
+                | Self::TrackPan { track_id }
+                | Self::InsertParam { track_id, .. }
+                if track_id == id
+        ) || matches!(
+            *self,
+            Self::TrackSend { track_id, to_track } if track_id == id || to_track == id
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AutoPoint {
+    pub tick: u32,
+    pub value: f32,
+    #[serde(default)]
+    pub tension: f32,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AutomationClip {
+    pub id: u32,
+    pub name: String,
+    pub color: usize,
+    pub target: AutomationTarget,
+    pub track: usize,
+    pub start_step: usize,
+    pub length_steps: usize,
+    #[serde(default)]
+    pub muted: bool,
+    pub points: Vec<AutoPoint>,
+}
+
+impl AutomationClip {
+    pub fn eval_at_tick(&self, abs_tick: f32) -> Option<f32> {
+        if self.muted || self.points.is_empty() {
+            return None;
+        }
+        let start = (self.start_step * TICKS_PER_STEP) as f32;
+        let end = ((self.start_step + self.length_steps) * TICKS_PER_STEP) as f32;
+        if abs_tick < start || abs_tick >= end {
+            return None;
+        }
+        let local = abs_tick - start;
+        if local <= self.points[0].tick as f32 {
+            return Some(self.points[0].value.clamp(0., 1.));
+        }
+        for pair in self.points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let ta = a.tick as f32;
+            let tb = b.tick as f32;
+            if local <= tb {
+                let span = (tb - ta).max(1e-6);
+                let u = ((local - ta) / span).clamp(0., 1.);
+                let exp = 2f32.powf(a.tension.clamp(-1., 1.) * 2.);
+                let shaped = u.powf(exp);
+                return Some((a.value + (b.value - a.value) * shaped).clamp(0., 1.));
+            }
+        }
+        Some(self.points.last().unwrap().value.clamp(0., 1.))
+    }
+}
+
+#[inline]
+pub fn auto_cutoff_hz(norm: f32) -> f32 {
+    60. * (18_000f32 / 60.).powf(norm.clamp(0., 1.))
+}
+
+#[inline]
+pub fn auto_res_value(norm: f32) -> f32 {
+    norm.clamp(0., 1.) * 90.
+}
+
+#[inline]
+pub fn pan_gains_f32(pan: f32) -> [f32; 2] {
+    let p = pan.clamp(-100., 100.) * 0.01;
+    [1. - p.max(0.), 1. + p.min(0.)]
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Channel {
     pub id: u32,
     pub name: String,
     pub color: usize,
     pub generator: Generator,
-    #[serde(default)]
-    pub inserts: Chain,
+    pub mixer_track: u32,
     #[serde(default)]
     pub sample: Option<Sample>,
     #[serde(default)]
@@ -226,10 +475,10 @@ impl Channel {
             name: generator.default_name().to_string(),
             color: generator.default_color(),
             generator,
-            inserts: Chain::default(),
+            mixer_track: 0,
             sample: None,
             volume: VolumeCurve::default(),
-            level: 80,
+            level: 100,
             pan: 0,
             mute: false,
             solo: false,
@@ -326,9 +575,12 @@ pub struct Song {
     #[serde(default)]
     pub loop_range: Option<(usize, usize)>,
     pub channels: Vec<Channel>,
+    pub mixer_tracks: Vec<MixerTrack>,
     pub patterns: Vec<Pattern>,
     pub playlist_tracks: Vec<PlaylistTrack>,
     pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub auto_clips: Vec<AutomationClip>,
     pub next_id: u32,
 }
 
@@ -338,11 +590,20 @@ fn unity() -> u8 {
 
 impl Default for Song {
     fn default() -> Self {
-        let channels = Generator::STARTERS
-            .into_iter()
-            .enumerate()
-            .map(|(i, g)| Channel::new((i + 1) as u32, g))
-            .collect();
+        let mut mixer_tracks = Vec::with_capacity(LANES);
+        let mut channels = Vec::with_capacity(LANES);
+        for (i, g) in Generator::STARTERS.into_iter().enumerate() {
+            let trk_id = (i + 1) as u32;
+            let ch_id = (LANES + i + 1) as u32;
+            mixer_tracks.push(MixerTrack::new(
+                trk_id,
+                g.default_name().to_string(),
+                g.default_color(),
+            ));
+            let mut ch = Channel::new(ch_id, g);
+            ch.mixer_track = trk_id;
+            channels.push(ch);
+        }
         let playlist_tracks = (0..LANES)
             .map(|i| PlaylistTrack {
                 name: format!("Track {}", i + 1),
@@ -360,7 +621,7 @@ impl Default for Song {
             muted: false,
         }];
         Self {
-            version: 6,
+            version: 7,
             master_inserts: Chain::default(),
             master: 100,
             bpm: 120,
@@ -368,9 +629,11 @@ impl Default for Song {
             bars: 1,
             loop_range: None,
             channels,
+            mixer_tracks,
             patterns,
             playlist_tracks,
             clips,
+            auto_clips: Vec::new(),
             next_id: 100,
         }
     }
@@ -487,15 +750,131 @@ struct LegacySongV5 {
     next_id: u32,
 }
 
+#[derive(Deserialize)]
+struct LegacyChannelV6 {
+    id: u32,
+    name: String,
+    color: usize,
+    generator: Generator,
+    #[serde(default)]
+    inserts: Chain,
+    #[serde(default)]
+    sample: Option<Sample>,
+    #[serde(default)]
+    volume: VolumeCurve,
+    level: u8,
+    pan: i8,
+    mute: bool,
+    solo: bool,
+    tune: i8,
+    decay: u8,
+    #[serde(default)]
+    cut: u8,
+    #[serde(default)]
+    cut_by: u8,
+    #[serde(default)]
+    envelope: Envelope,
+    #[serde(default)]
+    synth: SynthPatch,
+}
+#[derive(Deserialize)]
+struct LegacySongV6 {
+    #[serde(default)]
+    master_inserts: Chain,
+    #[serde(default = "unity")]
+    master: u8,
+    bpm: u16,
+    swing: u8,
+    bars: usize,
+    #[serde(default)]
+    loop_range: Option<(usize, usize)>,
+    channels: Vec<LegacyChannelV6>,
+    patterns: Vec<Pattern>,
+    playlist_tracks: Vec<PlaylistTrack>,
+    clips: Vec<Clip>,
+    next_id: u32,
+}
+
+fn migrate_v6(old: LegacySongV6) -> Song {
+    let max_used = old
+        .channels
+        .iter()
+        .map(|c| c.id)
+        .chain(old.patterns.iter().map(|p| p.id))
+        .chain(old.clips.iter().map(|c| c.id))
+        .max()
+        .unwrap_or(0);
+    let mut next_id = old.next_id.max(max_used.saturating_add(1)).max(1);
+    let mut alloc = || {
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        id
+    };
+
+    let mut mixer_tracks = Vec::with_capacity(old.channels.len());
+    let mut channels = Vec::with_capacity(old.channels.len());
+    for c in old.channels {
+        let trk_id = alloc();
+        mixer_tracks.push(MixerTrack {
+            id: trk_id,
+            name: c.name.clone(),
+            color: c.color,
+            inserts: c.inserts,
+            level: c.level,
+            pan: c.pan,
+            mute: c.mute,
+            solo: c.solo,
+            to_master: true,
+            sends: Vec::new(),
+        });
+        channels.push(Channel {
+            id: c.id,
+            name: c.name,
+            color: c.color,
+            generator: c.generator,
+            mixer_track: trk_id,
+            sample: c.sample,
+            volume: c.volume,
+            level: 100,
+            pan: 0,
+            mute: false,
+            solo: false,
+            tune: c.tune,
+            decay: c.decay,
+            cut: c.cut,
+            cut_by: c.cut_by,
+            envelope: c.envelope,
+            synth: c.synth,
+        });
+    }
+
+    Song {
+        version: 7,
+        master_inserts: old.master_inserts,
+        master: old.master,
+        bpm: old.bpm,
+        swing: old.swing,
+        bars: old.bars,
+        loop_range: old.loop_range,
+        channels,
+        mixer_tracks,
+        patterns: old.patterns,
+        playlist_tracks: old.playlist_tracks,
+        clips: old.clips,
+        auto_clips: Vec::new(),
+        next_id,
+    }
+}
+
 fn migrate_v5(old: LegacySongV5) -> Song {
     let mut base_pitches = BTreeMap::new();
-    let channels: Vec<Channel> = old
+    let channels: Vec<LegacyChannelV6> = old
         .channels
         .into_iter()
         .map(|c| {
             let has_sample = c.sample.is_some();
             base_pitches.insert(c.id, c.generator.default_pitch(has_sample));
-            Channel {
+            LegacyChannelV6 {
                 id: c.id,
                 name: c.name,
                 color: c.color,
@@ -552,8 +931,7 @@ fn migrate_v5(old: LegacySongV5) -> Song {
             }
         })
         .collect();
-    Song {
-        version: 6,
+    migrate_v6(LegacySongV6 {
         master_inserts: old.master_inserts,
         master: old.master,
         bpm: old.bpm,
@@ -565,7 +943,7 @@ fn migrate_v5(old: LegacySongV5) -> Song {
         playlist_tracks: old.playlist_tracks,
         clips: old.clips,
         next_id: old.next_id,
-    }
+    })
 }
 
 pub(crate) fn step_frame(bar_frames: usize, swing: u8, abs_step: usize) -> usize {
@@ -600,10 +978,11 @@ impl Song {
                     ..Self::default()
                 };
                 for (i, t) in old.tracks.into_iter().enumerate() {
+                    song.mixer_tracks[i].level = t.level;
+                    song.mixer_tracks[i].mute = t.mute;
+                    song.mixer_tracks[i].solo = t.solo;
                     let ch = &mut song.channels[i];
-                    ch.level = t.level;
-                    ch.mute = t.mute;
-                    ch.solo = t.solo;
+                    ch.level = 100;
                     ch.tune = t.tune;
                     ch.decay = t.decay;
                     let ch_id = ch.id;
@@ -630,17 +1009,64 @@ impl Song {
                 let old: LegacySongV5 = serde_json::from_value(value).map_err(|e| e.to_string())?;
                 migrate_v5(old)
             }
-            Some(6) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+            Some(6) => {
+                let old: LegacySongV6 = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                migrate_v6(old)
+            }
+            Some(7) => serde_json::from_value(value).map_err(|e| e.to_string())?,
             _ => return Err("Unsupported OxyLoops project version".into()),
         };
         song.validate()?;
         Ok(song)
     }
 
+    pub fn mixer_topological_order(&self) -> Result<Vec<usize>, String> {
+        let n = self.mixer_tracks.len();
+        let id_to_idx: BTreeMap<u32, usize> = self
+            .mixer_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+        let mut indegree = vec![0usize; n];
+        let mut adj = vec![Vec::new(); n];
+        for (src, trk) in self.mixer_tracks.iter().enumerate() {
+            for send in &trk.sends {
+                let Some(&dst) = id_to_idx.get(&send.to_track) else {
+                    return Err("Send references unknown mixer track".into());
+                };
+                if dst == src {
+                    return Err("Mixer track cannot send to itself".into());
+                }
+                adj[src].push(dst);
+                indegree[dst] += 1;
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (d == 0).then_some(i))
+            .collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some(u) = queue.pop_front() {
+            order.push(u);
+            for &v in &adj[u] {
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        if order.len() != n {
+            return Err("Mixer send routing contains a cycle".into());
+        }
+        Ok(order)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.master_inserts.validate()?;
-        if self.version != 6
-            || self.master > 100
+        if self.version != 7
+            || self.master > MAX_FADER
             || !(40..=240).contains(&self.bpm)
             || self.swing > 75
             || !(1..=MAX_SONG_BARS).contains(&self.bars)
@@ -652,6 +1078,33 @@ impl Song {
         {
             return Err("Invalid loop range".into());
         }
+        if self.mixer_tracks.is_empty() || self.mixer_tracks.len() > MAX_MIXER_TRACKS {
+            return Err("Mixer track count out of range".into());
+        }
+        let mut track_ids = HashSet::with_capacity(self.mixer_tracks.len());
+        for trk in &self.mixer_tracks {
+            if !track_ids.insert(trk.id) {
+                return Err("Duplicate mixer track ID".into());
+            }
+            if trk.name.trim().is_empty() || trk.name.len() > 128 || trk.color >= 8 {
+                return Err("Invalid mixer track metadata".into());
+            }
+            trk.inserts.validate()?;
+            if trk.level > MAX_FADER
+                || !(-100..=100).contains(&trk.pan)
+                || trk.sends.len() > MAX_SENDS
+            {
+                return Err(format!("Invalid settings on mixer track {}", trk.name));
+            }
+            let mut seen_sends = HashSet::with_capacity(trk.sends.len());
+            for send in &trk.sends {
+                if send.amount > 100 || !seen_sends.insert(send.to_track) {
+                    return Err(format!("Invalid send on mixer track {}", trk.name));
+                }
+            }
+        }
+        self.mixer_topological_order()?;
+
         if self.channels.is_empty() || self.channels.len() > MAX_CHANNELS {
             return Err("Channel count out of range".into());
         }
@@ -663,7 +1116,12 @@ impl Song {
             if ch.name.trim().is_empty() || ch.name.len() > 128 || ch.color >= 8 {
                 return Err("Invalid channel metadata".into());
             }
-            ch.inserts.validate()?;
+            if !track_ids.contains(&ch.mixer_track) {
+                return Err(format!(
+                    "Channel {} references unknown mixer track",
+                    ch.name
+                ));
+            }
             if let Some(sample) = &ch.sample {
                 sample.validate()?;
             }
@@ -674,7 +1132,7 @@ impl Song {
             }
             if ch.volume.points.len() > MAX_SONG_BARS + 1
                 || ch.volume.points.iter().any(|&v| v > 100)
-                || ch.level > 100
+                || ch.level > MAX_FADER
                 || !(-100..=100).contains(&ch.pan)
                 || !(-12..=12).contains(&ch.tune)
                 || !(1..=100).contains(&ch.decay)
@@ -754,6 +1212,69 @@ impl Song {
                 return Err("Invalid playlist clip".into());
             }
         }
+        if self.auto_clips.len() > MAX_AUTO_CLIPS {
+            return Err("Too many automation clips".into());
+        }
+        let mut auto_ids = HashSet::with_capacity(self.auto_clips.len());
+        for auto in &self.auto_clips {
+            if !auto_ids.insert(auto.id) {
+                return Err("Duplicate automation clip ID".into());
+            }
+            if auto.name.trim().is_empty()
+                || auto.name.len() > 128
+                || auto.color >= 8
+                || auto.track >= self.playlist_tracks.len()
+                || auto.length_steps == 0
+                || auto
+                    .start_step
+                    .checked_add(auto.length_steps)
+                    .is_none_or(|e| e > max_song_steps)
+                || auto.points.len() > MAX_AUTO_POINTS
+            {
+                return Err("Invalid automation clip".into());
+            }
+            match auto.target {
+                AutomationTarget::ChannelLevel { channel_id }
+                | AutomationTarget::ChannelPan { channel_id }
+                | AutomationTarget::SynthCutoff { channel_id }
+                | AutomationTarget::SynthResonance { channel_id } => {
+                    if !channel_ids.contains(&channel_id) {
+                        return Err("Automation clip references unknown channel".into());
+                    }
+                }
+                AutomationTarget::TrackLevel { track_id }
+                | AutomationTarget::TrackPan { track_id } => {
+                    if !track_ids.contains(&track_id) {
+                        return Err("Automation clip references unknown mixer track".into());
+                    }
+                }
+                AutomationTarget::TrackSend { track_id, to_track } => {
+                    if !track_ids.contains(&track_id) || !track_ids.contains(&to_track) {
+                        return Err("Automation clip references unknown send track".into());
+                    }
+                }
+                AutomationTarget::InsertParam { track_id, slot, .. } => {
+                    if !track_ids.contains(&track_id) || usize::from(slot) >= effects::MAX_SLOTS {
+                        return Err("Automation clip references invalid insert slot".into());
+                    }
+                }
+                AutomationTarget::MasterLevel => {}
+            }
+            let max_local_tick = (auto.length_steps * TICKS_PER_STEP) as u32;
+            let mut prev_tick = 0u32;
+            for (idx, pt) in auto.points.iter().enumerate() {
+                if pt.tick > max_local_tick
+                    || (idx > 0 && pt.tick < prev_tick)
+                    || !pt.value.is_finite()
+                    || !(0.0..=1.0).contains(&pt.value)
+                    || !pt.tension.is_finite()
+                    || !(-1.0..=1.0).contains(&pt.tension)
+                {
+                    return Err("Invalid automation breakpoint".into());
+                }
+                prev_tick = pt.tick;
+            }
+        }
         Ok(())
     }
 
@@ -766,8 +1287,10 @@ impl Song {
             .channels
             .iter()
             .map(|c| c.id)
+            .chain(self.mixer_tracks.iter().map(|t| t.id))
             .chain(self.patterns.iter().map(|p| p.id))
             .chain(self.clips.iter().map(|c| c.id))
+            .chain(self.auto_clips.iter().map(|a| a.id))
             .max()
             .unwrap_or(0);
         let id = self.next_id.max(max_used.saturating_add(1)).max(1);
@@ -777,6 +1300,186 @@ impl Song {
 
     pub fn channel_index(&self, id: u32) -> Option<usize> {
         self.channels.iter().position(|c| c.id == id)
+    }
+
+    pub fn mixer_track_index(&self, id: u32) -> Option<usize> {
+        self.mixer_tracks.iter().position(|t| t.id == id)
+    }
+
+    pub fn track_audible(&self, index: usize) -> bool {
+        let Some(trk) = self.mixer_tracks.get(index) else {
+            return false;
+        };
+        !trk.mute && (trk.solo || !self.mixer_tracks.iter().any(|t| t.solo))
+    }
+
+    pub fn eval_auto_target(&self, target: AutomationTarget, abs_tick: f32) -> Option<f32> {
+        let mut out = None;
+        for clip in &self.auto_clips {
+            if clip.target == target
+                && let Some(v) = clip.eval_at_tick(abs_tick)
+            {
+                out = Some(v);
+            }
+        }
+        out
+    }
+
+    pub fn add_mixer_track(&mut self, name: Option<String>) -> Option<usize> {
+        if self.mixer_tracks.len() >= MAX_MIXER_TRACKS {
+            return None;
+        }
+        let id = self.alloc_id();
+        let idx = self.mixer_tracks.len();
+        let label = name.unwrap_or_else(|| format!("Bus {}", idx + 1));
+        self.mixer_tracks.push(MixerTrack::new(id, label, idx % 8));
+        Some(idx)
+    }
+
+    pub fn remove_mixer_track(&mut self, index: usize) -> bool {
+        if self.mixer_tracks.len() <= 1 || index >= self.mixer_tracks.len() {
+            return false;
+        }
+        let removed_id = self.mixer_tracks.remove(index).id;
+        let fallback_id = self.mixer_tracks[0].id;
+        for ch in &mut self.channels {
+            if ch.mixer_track == removed_id {
+                ch.mixer_track = fallback_id;
+            }
+        }
+        for trk in &mut self.mixer_tracks {
+            trk.sends.retain(|s| s.to_track != removed_id);
+        }
+        self.auto_clips.retain(|c| !c.target.uses_track(removed_id));
+        true
+    }
+
+    pub fn would_create_send_cycle(&self, src_id: u32, dst_id: u32) -> bool {
+        if src_id == dst_id {
+            return true;
+        }
+        let mut stack = vec![dst_id];
+        let mut visited = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == src_id {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(trk) = self.mixer_tracks.iter().find(|t| t.id == cur) {
+                for s in &trk.sends {
+                    stack.push(s.to_track);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn set_send(
+        &mut self,
+        src_id: u32,
+        dst_id: u32,
+        amount: u8,
+        sidechain: bool,
+    ) -> Result<(), String> {
+        if amount > 100 {
+            return Err("Send amount out of range".into());
+        }
+        if !self.mixer_tracks.iter().any(|t| t.id == src_id)
+            || !self.mixer_tracks.iter().any(|t| t.id == dst_id)
+        {
+            return Err("Send references unknown mixer track".into());
+        }
+        if self.would_create_send_cycle(src_id, dst_id) {
+            return Err("Send routing would create a cycle".into());
+        }
+        let src = self
+            .mixer_tracks
+            .iter_mut()
+            .find(|t| t.id == src_id)
+            .unwrap();
+        if let Some(existing) = src.sends.iter_mut().find(|s| s.to_track == dst_id) {
+            existing.amount = amount;
+            existing.sidechain = sidechain;
+            Ok(())
+        } else {
+            if src.sends.len() >= MAX_SENDS {
+                return Err("Too many sends on mixer track".into());
+            }
+            src.sends.push(SendRoute {
+                to_track: dst_id,
+                amount,
+                sidechain,
+            });
+            Ok(())
+        }
+    }
+
+    pub fn remove_send(&mut self, src_id: u32, dst_id: u32) {
+        if let Some(src) = self.mixer_tracks.iter_mut().find(|t| t.id == src_id) {
+            src.sends.retain(|s| s.to_track != dst_id);
+        }
+        self.auto_clips.retain(|c| {
+            c.target
+                != AutomationTarget::TrackSend {
+                    track_id: src_id,
+                    to_track: dst_id,
+                }
+        });
+    }
+
+    pub fn add_auto_clip(
+        &mut self,
+        target: AutomationTarget,
+        track: usize,
+        start_step: usize,
+        length_steps: usize,
+        initial: f32,
+    ) -> Option<u32> {
+        if self.auto_clips.len() >= MAX_AUTO_CLIPS || self.playlist_tracks.is_empty() {
+            return None;
+        }
+        let max_song_steps = MAX_SONG_BARS * STEPS;
+        let len = length_steps.max(1).min(max_song_steps);
+        let start = start_step.min(max_song_steps.saturating_sub(len));
+        let lane = track.min(self.playlist_tracks.len() - 1);
+        let val = initial.clamp(0., 1.);
+        let id = self.alloc_id();
+        let name: String = target.label(self).chars().take(128).collect();
+        let color = self.auto_clips.len() % 8;
+        self.auto_clips.push(AutomationClip {
+            id,
+            name,
+            color,
+            target,
+            track: lane,
+            start_step: start,
+            length_steps: len,
+            muted: false,
+            points: vec![
+                AutoPoint {
+                    tick: 0,
+                    value: val,
+                    tension: 0.,
+                },
+                AutoPoint {
+                    tick: (len * TICKS_PER_STEP) as u32,
+                    value: val,
+                    tension: 0.,
+                },
+            ],
+        });
+        self.bars = self
+            .bars
+            .max((start + len).div_ceil(STEPS).min(MAX_SONG_BARS));
+        Some(id)
+    }
+
+    pub fn remove_auto_clip(&mut self, id: u32) -> bool {
+        let before = self.auto_clips.len();
+        self.auto_clips.retain(|c| c.id != id);
+        self.auto_clips.len() != before
     }
 
     pub fn pattern_index(&self, id: u32) -> Option<usize> {
@@ -801,6 +1504,14 @@ impl Song {
         if same > 0 {
             ch.name = format!("{} {}", generator.default_name(), same + 1);
         }
+        ch.mixer_track = if self.mixer_tracks.len() < MAX_MIXER_TRACKS {
+            let trk_id = self.alloc_id();
+            self.mixer_tracks
+                .push(MixerTrack::new(trk_id, ch.name.clone(), ch.color));
+            trk_id
+        } else {
+            self.mixer_tracks[0].id
+        };
         let idx = self.channels.len();
         self.channels.push(ch);
         Some(idx)
@@ -827,6 +1538,14 @@ impl Song {
         ch.name = name;
         ch.color = color;
         ch.sample = Some(sample);
+        ch.mixer_track = if self.mixer_tracks.len() < MAX_MIXER_TRACKS {
+            let trk_id = self.alloc_id();
+            self.mixer_tracks
+                .push(MixerTrack::new(trk_id, ch.name.clone(), ch.color));
+            trk_id
+        } else {
+            self.mixer_tracks[0].id
+        };
         self.channels.push(ch);
         Some(idx)
     }
@@ -836,10 +1555,27 @@ impl Song {
             return None;
         }
         let src_id = self.channels[index].id;
+        let src_track = self.channels[index].mixer_track;
         let id = self.alloc_id();
         let mut copy = self.channels[index].clone();
         copy.id = id;
         copy.name = format!("{} copy", copy.name).chars().take(128).collect();
+        copy.mixer_track = if self.mixer_tracks.len() < MAX_MIXER_TRACKS {
+            let trk_id = self.alloc_id();
+            let mut trk = self
+                .mixer_tracks
+                .iter()
+                .find(|t| t.id == src_track)
+                .cloned()
+                .unwrap_or_else(|| MixerTrack::new(trk_id, copy.name.clone(), copy.color));
+            trk.id = trk_id;
+            trk.name = copy.name.clone();
+            trk.sends.clear();
+            self.mixer_tracks.push(trk);
+            trk_id
+        } else {
+            src_track
+        };
         let dest = index + 1;
         self.channels.insert(dest, copy);
         for pat in &mut self.patterns {
@@ -858,6 +1594,7 @@ impl Song {
         for pat in &mut self.patterns {
             pat.tracks.remove(&id);
         }
+        self.auto_clips.retain(|c| !c.target.uses_channel(id));
         true
     }
 
@@ -990,6 +1727,12 @@ impl Song {
         for clip in &mut self.clips {
             if clip.track > track {
                 clip.track -= 1;
+            }
+        }
+        self.auto_clips.retain(|c| c.track != track);
+        for auto in &mut self.auto_clips {
+            if auto.track > track {
+                auto.track -= 1;
             }
         }
         true
@@ -1432,7 +2175,12 @@ impl Song {
         let Some(ch) = self.channels.get(index) else {
             return false;
         };
-        !ch.mute && ch.level > 0 && (ch.solo || !self.channels.iter().any(|c| c.solo))
+        let ch_on = !ch.mute && ch.level > 0 && (ch.solo || !self.channels.iter().any(|c| c.solo));
+        if !ch_on {
+            return false;
+        }
+        self.mixer_track_index(ch.mixer_track)
+            .is_some_and(|ti| self.track_audible(ti) && self.mixer_tracks[ti].level > 0)
     }
 
     /// Stopped audition bypasses channel and mixer settings.
@@ -1553,7 +2301,7 @@ impl Song {
         let bar = frames(self.bpm);
         let len = bar * count_bars;
         let mut mix = vec![0f32; len * 2];
-        let mut meters = vec![[[0f32; 2]; MAX_CHANNELS + 1]; len.div_ceil(WINDOW)];
+        let mut meters = vec![[[0f32; 2]; MAX_MIXER_TRACKS + 1]; len.div_ceil(WINDOW)];
         let mut scratch = vec![[0f32; 2]; bar];
 
         let virtual_clip;
@@ -1584,6 +2332,56 @@ impl Song {
                 .cloned()
                 .collect()
         };
+
+        let use_auto = pattern_idx.is_none() && !self.auto_clips.is_empty();
+        let trk_count = self.mixer_tracks.len();
+        let topo_order = self
+            .mixer_topological_order()
+            .unwrap_or_else(|_| (0..trk_count).collect());
+        let trk_id_to_idx: BTreeMap<u32, usize> = self
+            .mixer_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+        let any_ch_solo = self.channels.iter().any(|c| c.solo);
+        let trk_audible: Vec<bool> = (0..trk_count).map(|i| self.track_audible(i)).collect();
+        let trk_needs_sc: Vec<bool> = self
+            .mixer_tracks
+            .iter()
+            .map(|t| t.inserts.has_sidechain())
+            .collect();
+        let trk_has_auto_level: Vec<bool> = (0..trk_count)
+            .map(|i| {
+                let id = self.mixer_tracks[i].id;
+                use_auto
+                    && self.auto_clips.iter().any(|c| {
+                        !c.muted && c.target == AutomationTarget::TrackLevel { track_id: id }
+                    })
+            })
+            .collect();
+        let trk_has_auto_pan: Vec<bool> = (0..trk_count)
+            .map(|i| {
+                let id = self.mixer_tracks[i].id;
+                use_auto
+                    && self.auto_clips.iter().any(|c| {
+                        !c.muted && c.target == AutomationTarget::TrackPan { track_id: id }
+                    })
+            })
+            .collect();
+        let trk_has_auto_insert: Vec<bool> = (0..trk_count)
+            .map(|i| {
+                let id = self.mixer_tracks[i].id;
+                use_auto
+                    && self.auto_clips.iter().any(|c| {
+                        !c.muted
+                            && matches!(
+                                c.target,
+                                AutomationTarget::InsertParam { track_id, .. } if track_id == id
+                            )
+                    })
+            })
+            .collect();
 
         // Collect audible non-slide choke trigger frames per cut group.
         let mut cut_events: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
@@ -1627,12 +2425,54 @@ impl Song {
             list.dedup();
         }
 
-        for (index, ch) in self.channels.iter().enumerate() {
-            if !self.audible(index) {
-                continue;
+        // Precompute which tracks have any outgoing sends.
+        let mut trk_has_outgoing_send = vec![false; trk_count];
+        for (src_idx, trk) in self.mixer_tracks.iter().enumerate() {
+            for send in &trk.sends {
+                if trk_id_to_idx.contains_key(&send.to_track) {
+                    trk_has_outgoing_send[src_idx] = true;
+                }
             }
-            let automate = pattern_idx.is_none() && !ch.volume.is_neutral();
-            let gains = pan_gains(ch.pan).map(|g| g * f32::from(ch.level) / 100.);
+        }
+
+        let mut ch_by_track: Vec<Vec<usize>> = vec![Vec::new(); trk_count];
+        for (ch_idx, ch) in self.channels.iter().enumerate() {
+            if let Some(&t_idx) = trk_id_to_idx.get(&ch.mixer_track) {
+                ch_by_track[t_idx].push(ch_idx);
+            }
+        }
+
+        let mut track_bufs: Vec<Option<Vec<[f32; 2]>>> = (0..trk_count).map(|_| None).collect();
+        let mut sc_bufs: Vec<Option<Vec<[f32; 2]>>> = (0..trk_count).map(|_| None).collect();
+
+        let render_channel_into = |ch_idx: usize,
+                                   dst_buf: &mut Option<Vec<[f32; 2]>>,
+                                   scratch: &mut [[f32; 2]]| {
+            let ch = &self.channels[ch_idx];
+            let ch_has_level_auto = use_auto
+                && self.auto_clips.iter().any(|c| {
+                    !c.muted && c.target == AutomationTarget::ChannelLevel { channel_id: ch.id }
+                });
+            let ch_has_pan_auto = use_auto
+                && self.auto_clips.iter().any(|c| {
+                    !c.muted && c.target == AutomationTarget::ChannelPan { channel_id: ch.id }
+                });
+            let ch_has_synth_auto = use_auto
+                && ch.generator == Generator::Synth
+                && self.auto_clips.iter().any(|c| {
+                    !c.muted
+                        && matches!(
+                            c.target,
+                            AutomationTarget::SynthCutoff { channel_id }
+                            | AutomationTarget::SynthResonance { channel_id }
+                            if channel_id == ch.id
+                        )
+                });
+            if ch.mute || (any_ch_solo && !ch.solo) || (ch.level == 0 && !ch_has_level_auto) {
+                return;
+            }
+            let automate_curve = pattern_idx.is_none() && !ch.volume.is_neutral();
+            let base_gains = pan_gains(ch.pan).map(|g| g * fader_to_gain(ch.level));
 
             let has_choke = ch.cut_by != 0 && cut_events.contains_key(&ch.cut_by);
             let mut has_notes = false;
@@ -1656,13 +2496,14 @@ impl Song {
                 }
             }
             if !has_notes {
-                continue;
+                return;
             }
 
             let needs_stateful = ch.generator == Generator::Synth
                 || ch.envelope.enabled
                 || has_choke
-                || has_advanced;
+                || has_advanced
+                || ch_has_synth_auto;
             let mut phrase_cache: BTreeMap<u32, Vec<[f32; 2]>> = BTreeMap::new();
             let mut spans: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count_bars];
             let full_track = if needs_stateful {
@@ -1671,19 +2512,19 @@ impl Song {
                 } else {
                     &[]
                 };
-                let track = realtime::render_channel_offline(
+                let Some(track) = realtime::render_channel_offline(
                     self,
-                    index,
+                    ch_idx,
                     &active_clips,
                     chokes,
                     song_ticks,
                     bar,
                     len,
-                );
-                if track.is_none() {
-                    continue;
-                }
-                track
+                    use_auto,
+                ) else {
+                    return;
+                };
+                Some(track)
             } else {
                 let mut drum_zero = None;
                 let mut extra_notes: Vec<(usize, Note, usize)> = Vec::new();
@@ -1732,11 +2573,10 @@ impl Song {
                     }
                 }
                 if !has_audio {
-                    continue;
+                    return;
                 }
 
-                let needs_full_buf = ch.inserts.active() || !extra_notes.is_empty();
-                needs_full_buf.then(|| {
+                (!extra_notes.is_empty()).then(|| {
                     let mut track = vec![[0.; 2]; len];
                     for (dst, parts) in track.chunks_exact_mut(bar).zip(&spans) {
                         if !parts.is_empty() {
@@ -1761,13 +2601,11 @@ impl Song {
                             track[pos][1] += gain * s[1];
                         }
                     }
-                    if ch.inserts.active() {
-                        ch.inserts.process(&mut track, self.bpm);
-                    }
                     track
                 })
             };
 
+            let target = dst_buf.get_or_insert_with(|| vec![[0.; 2]; len]);
             let sum_bar = |dst: &mut [[f32; 2]], parts: &[(u32, usize)]| {
                 dst.fill([0.; 2]);
                 for &(pat_id, offset) in parts {
@@ -1779,57 +2617,308 @@ impl Song {
                 }
             };
 
-            for (b, parts) in spans.iter().enumerate() {
+            let iter_bars = if full_track.is_some() {
+                count_bars
+            } else {
+                spans.len()
+            };
+            for b in 0..iter_bars {
                 let source = if let Some(track) = &full_track {
                     &track[b * bar..(b + 1) * bar]
                 } else {
+                    let parts = &spans[b];
                     if parts.is_empty() {
                         continue;
                     }
-                    sum_bar(&mut scratch, parts);
+                    sum_bar(scratch, parts);
                     &scratch[..]
                 };
                 let start = b * bar;
-                let output = &mut mix[2 * start..2 * (start + bar)];
-                let mut offset = 0;
-                while offset < bar {
-                    let pos = start + offset;
-                    let window = pos / WINDOW;
-                    let end = (offset + WINDOW - pos % WINDOW).min(bar);
-                    let mut peak = meters[window][index];
-                    let out = &mut output[2 * offset..2 * end];
-                    for (j, (s, dst)) in source[offset..end]
-                        .iter()
-                        .zip(out.chunks_exact_mut(2))
-                        .enumerate()
-                    {
-                        let level = if automate {
-                            ch.volume.gain(pos + j, bar)
+                let out = &mut target[start..start + bar];
+                if !ch_has_level_auto && !ch_has_pan_auto && !automate_curve {
+                    for (dst, s) in out.iter_mut().zip(source) {
+                        dst[0] += s[0] * base_gains[0];
+                        dst[1] += s[1] * base_gains[1];
+                    }
+                } else {
+                    for (j, (dst, s)) in out.iter_mut().zip(source).enumerate() {
+                        let pos = start + j;
+                        let curve = if automate_curve {
+                            ch.volume.gain(pos, bar)
                         } else {
                             1.
                         };
-                        for c in 0..2 {
-                            let x = s[c] * level * gains[c];
-                            peak[c] = peak[c].max(x.abs());
-                            dst[c] += x;
+                        let gains = if ch_has_level_auto || ch_has_pan_auto {
+                            let blk = (pos / realtime::BLOCK) * realtime::BLOCK;
+                            let tick = (blk as f32 / bar as f32) * TICKS_PER_BAR as f32;
+                            let lvl = if ch_has_level_auto {
+                                self.eval_auto_target(
+                                    AutomationTarget::ChannelLevel { channel_id: ch.id },
+                                    tick,
+                                )
+                                .map_or_else(|| fader_to_gain(ch.level), normalized_to_fader_gain)
+                            } else {
+                                fader_to_gain(ch.level)
+                            };
+                            let pan = if ch_has_pan_auto {
+                                self.eval_auto_target(
+                                    AutomationTarget::ChannelPan { channel_id: ch.id },
+                                    tick,
+                                )
+                                .map_or_else(|| f32::from(ch.pan), |n| n * 200. - 100.)
+                            } else {
+                                f32::from(ch.pan)
+                            };
+                            pan_gains_f32(pan).map(|g| g * lvl)
+                        } else {
+                            base_gains
+                        };
+                        dst[0] += s[0] * curve * gains[0];
+                        dst[1] += s[1] * curve * gains[1];
+                    }
+                }
+            }
+        };
+
+        for &trk_idx in &topo_order {
+            let trk = &self.mixer_tracks[trk_idx];
+            let audible = trk_audible[trk_idx];
+            let can_sc_send = !trk.mute
+                && (trk.level > 0 || trk_has_auto_level[trk_idx])
+                && trk.sends.iter().any(|s| {
+                    s.sidechain
+                        && trk_id_to_idx
+                            .get(&s.to_track)
+                            .is_some_and(|&d| trk_needs_sc[d])
+                });
+            let need_output = audible || can_sc_send;
+            if !need_output {
+                track_bufs[trk_idx] = None;
+                sc_bufs[trk_idx] = None;
+                continue;
+            }
+
+            let mut buf = track_bufs[trk_idx].take();
+            for &ch_idx in &ch_by_track[trk_idx] {
+                render_channel_into(ch_idx, &mut buf, &mut scratch);
+            }
+
+            let Some(mut data) = buf else {
+                sc_bufs[trk_idx] = None;
+                continue;
+            };
+            let sc_in = sc_bufs[trk_idx].take();
+
+            let use_stateful_chain =
+                (trk_needs_sc[trk_idx] && sc_in.is_some()) || trk_has_auto_insert[trk_idx];
+            if trk.inserts.active() {
+                if use_stateful_chain {
+                    let mut state = effects::ChainState::from_chain(&trk.inserts);
+                    let mut overrides: [(usize, u8, f32); effects::MAX_SLOTS * 2] =
+                        [(0, 0, 0.); effects::MAX_SLOTS * 2];
+                    for pass in 0..2 {
+                        let mut cursor = 0usize;
+                        while cursor < len {
+                            let end = (cursor + realtime::BLOCK).min(len);
+                            let tick = (cursor as f32 / bar as f32) * TICKS_PER_BAR as f32;
+                            let mut ov_len = 0usize;
+                            if trk_has_auto_insert[trk_idx] {
+                                for clip in &self.auto_clips {
+                                    if let AutomationTarget::InsertParam {
+                                        track_id,
+                                        slot,
+                                        param,
+                                    } = clip.target
+                                        && track_id == trk.id
+                                        && let Some(val) = clip.eval_at_tick(tick)
+                                    {
+                                        let slot_u = usize::from(slot);
+                                        if let Some(existing) = overrides[..ov_len]
+                                            .iter_mut()
+                                            .find(|(s, p, _)| *s == slot_u && *p == param)
+                                        {
+                                            existing.2 = val;
+                                        } else if ov_len < overrides.len() {
+                                            overrides[ov_len] = (slot_u, param, val);
+                                            ov_len += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let sc_slice = sc_in.as_deref().map(|s| &s[cursor..end]);
+                            if pass == 0 {
+                                let mut tmp = data[cursor..end].to_vec();
+                                state.process_block_ex(
+                                    &trk.inserts,
+                                    self.bpm,
+                                    &mut tmp,
+                                    sc_slice,
+                                    &overrides[..ov_len],
+                                );
+                            } else {
+                                state.process_block_ex(
+                                    &trk.inserts,
+                                    self.bpm,
+                                    &mut data[cursor..end],
+                                    sc_slice,
+                                    &overrides[..ov_len],
+                                );
+                            }
+                            cursor = end;
                         }
                     }
-                    meters[window][index] = peak;
-                    offset = end;
+                } else {
+                    trk.inserts.process(&mut data, self.bpm);
+                }
+            }
+
+            // Apply track fader / pan (with block-quantized automation matching LiveEngine).
+            let base_gains = pan_gains(trk.pan).map(|g| g * fader_to_gain(trk.level));
+            let has_trk_auto = trk_has_auto_level[trk_idx] || trk_has_auto_pan[trk_idx];
+            if !has_trk_auto {
+                for frame in &mut data {
+                    frame[0] *= base_gains[0];
+                    frame[1] *= base_gains[1];
+                }
+            } else {
+                let mut cursor = 0usize;
+                while cursor < len {
+                    let end = (cursor + realtime::BLOCK).min(len);
+                    let tick = (cursor as f32 / bar as f32) * TICKS_PER_BAR as f32;
+                    let lvl = if trk_has_auto_level[trk_idx] {
+                        self.eval_auto_target(
+                            AutomationTarget::TrackLevel { track_id: trk.id },
+                            tick,
+                        )
+                        .map_or_else(|| fader_to_gain(trk.level), normalized_to_fader_gain)
+                    } else {
+                        fader_to_gain(trk.level)
+                    };
+                    let pan = if trk_has_auto_pan[trk_idx] {
+                        self.eval_auto_target(AutomationTarget::TrackPan { track_id: trk.id }, tick)
+                            .map_or_else(|| f32::from(trk.pan), |n| n * 200. - 100.)
+                    } else {
+                        f32::from(trk.pan)
+                    };
+                    let gains = pan_gains_f32(pan).map(|g| g * lvl);
+                    for frame in &mut data[cursor..end] {
+                        frame[0] *= gains[0];
+                        frame[1] *= gains[1];
+                    }
+                    cursor = end;
+                }
+            }
+
+            // Route post-fader signal to sends (sidechain triggers even when another track is soloed).
+            if trk_has_outgoing_send[trk_idx] {
+                for send in &trk.sends {
+                    let Some(&dst_idx) = trk_id_to_idx.get(&send.to_track) else {
+                        continue;
+                    };
+                    if send.sidechain {
+                        if trk.mute
+                            || (trk.level == 0 && !trk_has_auto_level[trk_idx])
+                            || !trk_needs_sc[dst_idx]
+                        {
+                            continue;
+                        }
+                    } else if !audible {
+                        continue;
+                    }
+                    let has_send_auto = use_auto
+                        && self.auto_clips.iter().any(|c| {
+                            !c.muted
+                                && c.target
+                                    == AutomationTarget::TrackSend {
+                                        track_id: trk.id,
+                                        to_track: send.to_track,
+                                    }
+                        });
+                    let base_send = f32::from(send.amount) * 0.01;
+                    if base_send == 0. && !has_send_auto {
+                        continue;
+                    }
+                    let target_vec = if send.sidechain {
+                        sc_bufs[dst_idx].get_or_insert_with(|| vec![[0.; 2]; len])
+                    } else {
+                        track_bufs[dst_idx].get_or_insert_with(|| vec![[0.; 2]; len])
+                    };
+                    if !has_send_auto {
+                        for (dst, s) in target_vec.iter_mut().zip(&data) {
+                            dst[0] += s[0] * base_send;
+                            dst[1] += s[1] * base_send;
+                        }
+                    } else {
+                        let mut cursor = 0usize;
+                        while cursor < len {
+                            let end = (cursor + realtime::BLOCK).min(len);
+                            let tick = (cursor as f32 / bar as f32) * TICKS_PER_BAR as f32;
+                            let amt = self
+                                .eval_auto_target(
+                                    AutomationTarget::TrackSend {
+                                        track_id: trk.id,
+                                        to_track: send.to_track,
+                                    },
+                                    tick,
+                                )
+                                .unwrap_or(base_send);
+                            for (dst, s) in
+                                target_vec[cursor..end].iter_mut().zip(&data[cursor..end])
+                            {
+                                dst[0] += s[0] * amt;
+                                dst[1] += s[1] * amt;
+                            }
+                            cursor = end;
+                        }
+                    }
+                }
+            }
+
+            if audible {
+                for (w, chunk) in data.chunks(WINDOW).enumerate() {
+                    let mut peak = meters[w][trk_idx];
+                    for s in chunk {
+                        peak[0] = peak[0].max(s[0].abs());
+                        peak[1] = peak[1].max(s[1].abs());
+                    }
+                    meters[w][trk_idx] = peak;
+                }
+                if trk.to_master {
+                    for (dst, s) in mix.chunks_exact_mut(2).zip(&data) {
+                        dst[0] += s[0];
+                        dst[1] += s[1];
+                    }
                 }
             }
         }
 
         self.master_inserts
             .process(mix.as_chunks_mut::<2>().0, self.bpm);
-        let master = f32::from(self.master) * 0.01;
-        for (chunk, peaks) in mix.chunks_mut(2 * WINDOW).zip(&mut meters) {
-            for frame in chunk.chunks_exact_mut(2) {
-                for (peak, x) in peaks[MASTER_METER].iter_mut().zip(frame) {
+        let has_master_auto = use_auto
+            && self
+                .auto_clips
+                .iter()
+                .any(|c| !c.muted && c.target == AutomationTarget::MasterLevel);
+        let base_master = fader_to_gain(self.master);
+        let mix_frames = mix.as_chunks_mut::<2>().0;
+        let mut cursor = 0usize;
+        while cursor < len {
+            let end = (cursor + realtime::BLOCK).min(len);
+            let master = if has_master_auto {
+                let tick = (cursor as f32 / bar as f32) * TICKS_PER_BAR as f32;
+                self.eval_auto_target(AutomationTarget::MasterLevel, tick)
+                    .map_or(base_master, normalized_to_fader_gain)
+            } else {
+                base_master
+            };
+            for (i, frame) in mix_frames[cursor..end].iter_mut().enumerate() {
+                let w = (cursor + i) / WINDOW;
+                for (peak, x) in meters[w][MASTER_METER].iter_mut().zip(frame.iter_mut()) {
                     *x = master * *x / (1. + x.abs());
                     *peak = peak.max(x.abs());
                 }
             }
+            cursor = end;
         }
         Mix {
             samples: mix,
@@ -1854,21 +2943,34 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
                 volume.set(b + 1, v);
             }
         }
-        let mut ch = Channel::new((i + 1) as u32, Generator::STARTERS[i]);
-        ch.inserts = if old.version < 4 {
-            Chain::default()
-        } else {
-            lane.inserts.clone()
-        };
-        ch.sample = lane.sample.clone();
-        ch.volume = volume;
-        ch.level = lane.level;
-        ch.pan = lane.pan;
-        ch.mute = lane.mute;
-        ch.solo = lane.solo;
-        ch.tune = lane.tune;
-        ch.decay = lane.decay;
-        channels.push(ch);
+        let generator = Generator::STARTERS[i];
+        channels.push(LegacyChannelV6 {
+            id: (i + 1) as u32,
+            name: generator.default_name().to_string(),
+            color: generator.default_color(),
+            generator,
+            inserts: if old.version < 4 {
+                Chain::default()
+            } else {
+                lane.inserts.clone()
+            },
+            sample: lane.sample.clone(),
+            volume,
+            level: lane.level,
+            pan: lane.pan,
+            mute: lane.mute,
+            solo: lane.solo,
+            tune: lane.tune,
+            decay: lane.decay,
+            cut: 0,
+            cut_by: 0,
+            envelope: if generator == Generator::Synth {
+                Envelope::synth_default()
+            } else {
+                Envelope::default()
+            },
+            synth: SynthPatch::default(),
+        });
     }
 
     let playlist_tracks = (0..LANES)
@@ -1910,7 +3012,9 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
             let mut pat = Pattern::new(pat_id, format!("Pattern {bank_label}"), bank, 1);
             for (i, _) in &note_lanes {
                 let ch_id = channels[*i].id;
-                let base = channels[*i].default_pitch();
+                let base = channels[*i]
+                    .generator
+                    .default_pitch(channels[*i].sample.is_some());
                 let notes = old.lanes[*i].patterns[bank]
                     .iter()
                     .map(|n| Note {
@@ -1944,7 +3048,9 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
                 let mut pat =
                     Pattern::new(pat_id, format!("{} {}", NAMES[i], BANK_LABELS[bank]), i, 1);
                 let ch_id = channels[i].id;
-                let base = channels[i].default_pitch();
+                let base = channels[i]
+                    .generator
+                    .default_pitch(channels[i].sample.is_some());
                 let notes = old.lanes[i].patterns[bank]
                     .iter()
                     .map(|n| Note {
@@ -1989,8 +3095,7 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
         });
     }
 
-    Ok(Song {
-        version: 6,
+    Ok(migrate_v6(LegacySongV6 {
         master_inserts: if old.version < 4 {
             Chain::default()
         } else {
@@ -2006,12 +3111,12 @@ fn migrate_v4(old: LegacySongV4) -> Result<Song, String> {
         playlist_tracks,
         clips,
         next_id,
-    })
+    }))
 }
 
 pub const WINDOW: usize = 1024;
-pub type Levels = [[f32; 2]; MAX_CHANNELS + 1];
-pub const ZERO_LEVELS: Levels = [[0.; 2]; MAX_CHANNELS + 1];
+pub type Levels = [[f32; 2]; MAX_MIXER_TRACKS + 1];
+pub const ZERO_LEVELS: Levels = [[0.; 2]; MAX_MIXER_TRACKS + 1];
 pub struct Mix {
     pub samples: Vec<f32>,
     pub meters: Vec<Levels>,

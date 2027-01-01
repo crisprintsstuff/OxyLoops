@@ -166,7 +166,7 @@ struct Telemetry {
     loop_frames: AtomicU64,
     preview_active: AtomicBool,
     preview_phase_bits: AtomicU32,
-    meters: [[AtomicU32; 2]; MAX_CHANNELS + 1],
+    meters: [[AtomicU32; 2]; oxyloops_song::MAX_MIXER_TRACKS + 1],
     cpu_permille: AtomicU32,
     xruns: AtomicU64,
     callbacks: AtomicU64,

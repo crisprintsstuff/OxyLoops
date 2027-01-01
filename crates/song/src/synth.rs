@@ -611,6 +611,8 @@ pub struct SynthVoice {
     slide_step: f32,
     slide_left: usize,
     slide_target: f32,
+    cutoff_override: Option<f32>,
+    res_override: Option<f32>,
 }
 
 impl SynthVoice {
@@ -636,7 +638,14 @@ impl SynthVoice {
             slide_step: 0.,
             slide_left: 0,
             slide_target: p,
+            cutoff_override: None,
+            res_override: None,
         }
+    }
+
+    pub fn set_filter_override(&mut self, cutoff_hz: Option<f32>, resonance: Option<f32>) {
+        self.cutoff_override = cutoff_hz;
+        self.res_override = resonance;
     }
 
     pub fn start_slide(&mut self, target_pitch: f32, frames: usize) {
@@ -714,10 +723,16 @@ impl SynthVoice {
         let mut out = [left, right];
         let spec = &self.patch.filter;
         if spec.mode != FilterMode::Off {
+            let base_cutoff = self
+                .cutoff_override
+                .unwrap_or_else(|| f32::from(spec.cutoff));
+            let base_res = self
+                .res_override
+                .unwrap_or_else(|| f32::from(spec.resonance));
             let octaves = flt * (f32::from(spec.env_amount) * 0.01) * 4.;
-            let cutoff = (f32::from(spec.cutoff) * 2f32.powf(octaves)).clamp(40., 18_500.);
+            let cutoff = (base_cutoff * 2f32.powf(octaves)).clamp(40., 18_500.);
             let g = (PI * cutoff / RATE as f32).tan();
-            let k = (2. - 1.9 * f32::from(spec.resonance) * 0.01).max(0.25);
+            let k = (2. - 1.9 * base_res.clamp(0., 90.) * 0.01).max(0.25);
             let a1 = 1. / (1. + g * (g + k));
             let a2 = g * a1;
             let a3 = g * a2;

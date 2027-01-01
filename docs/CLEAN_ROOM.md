@@ -132,3 +132,29 @@ multi-select, ghost notes, vector slide-note icons, and per-note **Velocity**
 and **Pan** lanes. All view preferences stay session-only. Tests cover
 overlap-safe note edits, boundary clamping, keyboard shortcuts, undo/redo,
 ghost/slide rendering, and session-only isolation.
+
+## Routable mixer, parametric EQ and universal automation clips
+
+RFC 0008 upgrades projects to version 7 JSON with decoupled `mixer_tracks`
+(buses, acyclic sends via Kahn's topological sort, solo-independent sidechain
+trigger sends, piecewise dB faders `0..=125` matching `0..=100` linearly) and
+universal tension-curved `auto_clips` targeting channel, synth filter, mixer
+track, send, insert slot, and master parameters.
+
+- 7-band Parametric EQ biquad coefficients (`LowCut`, `LowShelf`, `Peak`,
+  `HighShelf`, `HighCut`) are informed by Robert Bristow-Johnson (2005),
+  *Cookbook formulae for audio EQ biquad filter coefficients*.
+- The insert `Filter` (`LowPass`, `BandPass`, `HighPass`) uses linear
+  trapezoidal 2-pole State-Variable Filter integration informed by Andrew
+  Simper (2013), *Linear Trapezoidal Integrated State Variable Filter*, Cytomic.
+- The `Saturator` uses hyperbolic tangent soft clipping with a complementary
+  1.2 kHz one-pole tilt filter. Sidechain compression reuses the existing
+  stereo-linked peak follower with an external key buffer.
+- All mixer routing (`RoutingTable`, `track_bufs`, `sc_bufs`), interactive
+  log-frequency EQ plotting, and playlist automation curves were written
+  independently with egui primitives and Rust `std`. No new dependencies,
+  external DSP libraries, proprietary presets, or recordings were added.
+- Tests cover v1–v6 migration, dB fader curves, DAG routing and cycle
+  rejection, soloed sidechain ducking, steady-state EQ/Saturator/Filter DSP
+  versus analytical response, universal automation curves, `< 1e-4` live-to-
+  offline parity, and desktop UI workflows.

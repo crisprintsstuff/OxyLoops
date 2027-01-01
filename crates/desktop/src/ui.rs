@@ -15,7 +15,7 @@ use oxyloops_song::{
     TICKS_PER_STEP,
 };
 pub(crate) use pianoroll::{NoteLane, PrDrag};
-pub(crate) use playlist::ClipDrag;
+pub(crate) use playlist::{AutoDrag, ClipDrag};
 use std::time::Duration;
 
 const BG: C = C::from_rgb(16, 17, 22);
@@ -336,6 +336,9 @@ impl Studio {
                             self.selected_notes.iter().copied().collect();
                         self.song.delete_notes(pat_idx, ch_id, &keys);
                         self.selected_notes.clear();
+                    } else if let Some(auto_id) = self.selected_auto_clip {
+                        self.song.remove_auto_clip(auto_id);
+                        self.selected_auto_clip = None;
                     } else if let Some(clip_id) = self.selected_clip {
                         self.song.clips.retain(|c| c.id != clip_id);
                         self.selected_clip = None;
@@ -411,7 +414,8 @@ impl Studio {
                                 self.audio.stop();
                             }
                             if view == View::Mixer {
-                                self.bus = Some(self.channel);
+                                let trk_id = self.song.channels[self.channel].mixer_track;
+                                self.bus = self.song.mixer_track_index(trk_id).or(Some(0));
                                 self.slot = 0;
                             }
                             self.view = view;
@@ -467,7 +471,7 @@ impl Studio {
                     View::Arrange if self.editor_mode == EditorMode::PianoRoll => "Click to add   •   Right-click del   •   Double-click slide   •   Drag edges resize   •   Drag empty box-select   •   Arrows move   •   Ctrl/Cmd+A",
                     View::Arrange=>"Click lane to add   •   Drag to move (Shift-drag copies)   •   Drag edges to trim/tile   •   Right-click clip   •   Drag ruler for loop   •   F8 Browser",
                     View::Sampler=>"Choke groups, DAHDSR envelopes, 3-Osc Synth, or drop a WAV onto the selected channel.",
-                    View::Mixer=>"Select a channel header for inserts. Double-click a fader to reset it.",
+                    View::Mixer=>"Select a mixer track header for inserts and sends. Double-click a fader to reset it.",
                     View::Library=>"Preview plays the dry sample. Load replaces a channel or New channel appends one."
                 };
                 ui.colored_label(DIM,if self.status.is_empty(){hint}else{&self.status});
@@ -720,6 +724,25 @@ impl Studio {
             }
             ui.label("Vel");
             number(ui, &mut self.velocity, 1..=100);
+            let cur_trk_id = self.song.channels[ch_idx].mixer_track;
+            let cur_trk_label = self
+                .song
+                .mixer_track_index(cur_trk_id)
+                .map_or_else(|| "Trk ?".into(), |i| format!("T{}", i + 1));
+            ComboBox::from_id_salt("ch_mixer_track")
+                .selected_text(cur_trk_label)
+                .width(54.)
+                .show_ui(ui, |ui| {
+                    for (ti, trk) in self.song.mixer_tracks.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.song.channels[ch_idx].mixer_track,
+                            trk.id,
+                            format!("{}: {}", ti + 1, trk.name),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text("Route channel output to mixer track");
             ui.separator();
             ui.menu_button("+ Channel", |ui| {
                 for generator in Generator::ALL {
@@ -769,14 +792,17 @@ impl Studio {
             && let Some(idx) = self.song.add_channel(generator)
         {
             self.channel = idx;
-            self.bus = Some(idx);
+            let trk_id = self.song.channels[idx].mixer_track;
+            self.bus = self.song.mixer_track_index(trk_id);
         } else if clone_ch && let Some(idx) = self.song.clone_channel(ch_idx) {
             self.channel = idx;
-            self.bus = Some(idx);
+            let trk_id = self.song.channels[idx].mixer_track;
+            self.bus = self.song.mixer_track_index(trk_id);
         } else if let Some((from, to)) = move_ch {
             self.song.move_channel(from, to);
             self.channel = to;
-            self.bus = Some(to);
+            let trk_id = self.song.channels[to].mixer_track;
+            self.bus = self.song.mixer_track_index(trk_id);
         } else if remove_ch {
             self.song.remove_channel(ch_idx);
             self.clamp_selection();
@@ -906,7 +932,9 @@ impl Studio {
                 }
                 ui.put(
                     harea(168., y + 1., 52., row_h - 5.),
-                    DragValue::new(&mut ch.level).range(0..=100).suffix("%"),
+                    DragValue::new(&mut ch.level)
+                        .range(0..=oxyloops_song::MAX_FADER)
+                        .suffix("%"),
                 );
                 ui.put(
                     harea(224., y + 1., 48., row_h - 5.),
@@ -1107,7 +1135,7 @@ mod tests {
 
         app.view = View::Mixer;
         app.bus = Some(8);
-        app.song.channels[8]
+        app.song.mixer_tracks[8]
             .inserts
             .slots
             .push(oxyloops_song::effects::Insert {
@@ -1368,12 +1396,12 @@ mod tests {
         app.view = View::Sampler;
         run_ui(&ctx, &mut app, vec![]);
 
-        // Validate and round-trip through v6 JSON.
+        // Validate and round-trip through v7 JSON.
         app.song.validate().unwrap();
         let bytes = app.song.save();
         let loaded = oxyloops_song::Song::load(&bytes).unwrap();
         assert_eq!(loaded, app.song);
-        assert_eq!(loaded.version(), 6);
+        assert_eq!(loaded.version(), 7);
     }
 
     #[test]
@@ -1497,5 +1525,127 @@ mod tests {
         assert!(!saved.contains("pr_ghosts"));
         assert!(!saved.contains("pr_lane"));
         assert!(!saved.contains("selected_notes"));
+    }
+
+    #[test]
+    fn routable_mixer_parametric_eq_and_automation_clip_ui_workflow() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+
+        // Add Drum Bus and Reverb Send bus, route Kick to Drum Bus, sidechain Kick -> Bass.
+        let drum_bus = app.song.add_mixer_track(Some("Drum Bus".into())).unwrap();
+        let rev_bus = app.song.add_mixer_track(Some("Reverb".into())).unwrap();
+        let drum_bus_id = app.song.mixer_tracks[drum_bus].id;
+        let rev_bus_id = app.song.mixer_tracks[rev_bus].id;
+        let kick_trk_id = app.song.mixer_tracks[0].id;
+        let bass_trk_id = app.song.mixer_tracks[6].id;
+
+        app.song.channels[0].mixer_track = drum_bus_id;
+        app.song
+            .set_send(drum_bus_id, rev_bus_id, 35, false)
+            .unwrap();
+        app.song
+            .set_send(kick_trk_id, bass_trk_id, 100, true)
+            .unwrap();
+
+        // Populate Parametric EQ, Saturator, Filter, and Sidechain Compressor inserts.
+        app.song.mixer_tracks[drum_bus].inserts.slots = vec![
+            oxyloops_song::effects::Insert {
+                bypass: false,
+                effect: oxyloops_song::effects::Effect::ParametricEq {
+                    bands: oxyloops_song::effects::EqBand::DEFAULT_SEVEN,
+                },
+            },
+            oxyloops_song::effects::Insert {
+                bypass: false,
+                effect: oxyloops_song::effects::Effect::Saturator {
+                    drive: 40,
+                    tone: 20,
+                    output: 0,
+                    mix: 80,
+                },
+            },
+        ];
+        app.song.mixer_tracks[rev_bus].inserts.slots = vec![oxyloops_song::effects::Insert {
+            bypass: false,
+            effect: oxyloops_song::effects::Effect::Filter {
+                mode: oxyloops_song::synth::FilterMode::LowPass,
+                cutoff: 2200,
+                resonance: 35,
+                drive: 10,
+                mix: 100,
+            },
+        }];
+        app.song.mixer_tracks[6].inserts.slots = vec![oxyloops_song::effects::Insert {
+            bypass: false,
+            effect: oxyloops_song::effects::Effect::Compressor {
+                threshold: -24,
+                ratio: 6,
+                attack: 5,
+                release: 120,
+                makeup: 2,
+                sidechain: true,
+            },
+        }];
+
+        // Render Mixer view on Drum Bus (Parametric EQ & Saturator), Reverb (Filter), Bass (SC Comp), and Master.
+        app.view = View::Mixer;
+        for (bus, slot) in [
+            (Some(drum_bus), 0),
+            (Some(drum_bus), 1),
+            (Some(rev_bus), 0),
+            (Some(6), 0),
+            (None, 0),
+        ] {
+            app.bus = bus;
+            app.slot = slot;
+            run_ui(&ctx, &mut app, vec![]);
+        }
+
+        // Add automation clip in Arrange view, verify Delete removes it, and undo restores it.
+        app.view = View::Arrange;
+        let auto_id = app
+            .song
+            .add_auto_clip(
+                oxyloops_song::AutomationTarget::TrackLevel {
+                    track_id: drum_bus_id,
+                },
+                1,
+                0,
+                16,
+                0.75,
+            )
+            .unwrap();
+        let before = app.song.clone();
+        app.selected_auto_clip = Some(auto_id);
+        run_ui(&ctx, &mut app, vec![]);
+
+        app.history.record(before.clone(), false);
+        run_ui(
+            &ctx,
+            &mut app,
+            vec![Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.song.auto_clips.is_empty());
+        assert_eq!(app.selected_auto_clip, None);
+        app.history.move_edit(&mut app.song, false);
+        assert_eq!(app.song, before);
+
+        // v7 round-trip persists routing/inserts/automation without leaking session-only UI state.
+        let bytes = app.song.save();
+        let loaded = oxyloops_song::Song::load(&bytes).unwrap();
+        assert_eq!(loaded, app.song);
+        assert_eq!(loaded.version(), 7);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("selected_auto_clip"));
+        assert!(!text.contains("auto_drag"));
+        assert!(!text.contains("eq_band"));
     }
 }

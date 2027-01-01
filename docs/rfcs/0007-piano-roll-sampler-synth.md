@@ -1,5 +1,5 @@
 # RFC 0007 — Deep piano roll, sampler envelopes, choke groups and 3-oscillator synth
-Draft for review (Part 1 merged in PR #8; Part 2 under review)
+Implemented (PR #8, PR #9)
 
 ## Motivation
 Version 5 songs store notes at 1/16-step resolution across two octaves (`0..=23`),
