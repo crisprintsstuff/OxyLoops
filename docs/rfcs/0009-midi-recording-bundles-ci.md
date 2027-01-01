@@ -74,11 +74,14 @@ three focused modules and cross-platform GitHub Actions CI:
 7. **Cross-platform CI (`.github/workflows/ci.yml`)**
    - `fmt-clippy` (`ubuntu-latest`): `cargo fmt --all --check` and
      `cargo clippy --workspace --all-targets -- -D warnings`.
-   - `test` (`ubuntu-latest`, `windows-latest`, `macos-latest`):
+   - `test` (`ubuntu-latest`, `windows-latest`, `macos-latest` on `macos-15-intel`
+     plus an `aarch64-apple-darwin` cross-build):
      `cargo test --workspace --locked` and `cargo build --release --locked -p oxyloops-desktop`.
-   - `web` (`ubuntu-latest`): `scripts/build.py` + `scripts/test_web.py`.
+   - `web` (`ubuntu-latest`): installs cached `wasm-bindgen-cli 0.2.114`, then
+     runs `scripts/build.py` + `scripts/test_web.py`.
    - `headless-desktop` (`ubuntu-latest`): `render_timing` (`dry`, `--mixer`,
-     `--audio-clips`) + Xvfb `1440×960` screenshot artifact.
+     `--audio-clips`) + Xvfb `1440×960` screenshot artifact with software OpenGL
+     (`libxkbcommon-x11-0` + Mesa).
 
 ## Physical Device Listening & Hardware QA Checklist
 

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -30,11 +34,15 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          # Keep the test (macos-latest) check name while using the Intel runner pool.
+          - os: macos-latest
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner || matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.94.0
@@ -46,6 +54,11 @@ jobs:
           sudo apt-get install -y libasound2-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p oxyloops-desktop
+      - name: Build Apple Silicon desktop app
+        if: matrix.os == 'macos-latest'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked -p oxyloops-desktop --target aarch64-apple-darwin
 
   web:
     name: web build + playwright
@@ -59,6 +72,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Cache wasm-bindgen CLI
+        uses: actions/cache@v4
+        id: wbg-cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.114
+      - name: Install matching wasm-bindgen CLI
+        if: steps.wbg-cache.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
       - name: Build standalone web app
         run: python3 scripts/build.py
       - name: Install Playwright Chromium
@@ -70,6 +92,7 @@ jobs:
         with:
           name: web-editor-screenshot
           path: target/editor.png
+          if-no-files-found: error
 
   headless-desktop:
     name: headless desktop + render_timing
@@ -81,7 +104,7 @@ jobs:
       - name: Install Linux dependencies and Xvfb
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libasound2-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev
+          sudo apt-get install -y xvfb libasound2-dev libgl1-mesa-dev libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0 libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev
       - run: cargo build --release --locked -p oxyloops-desktop
       - name: Benchmark dry and mixer render timing
         run: |
@@ -89,8 +112,14 @@ jobs:
           cargo run --release --locked -p oxyloops-song --example render_timing -- --mixer
           cargo run --release --locked -p oxyloops-song --example render_timing -- --audio-clips
       - name: Capture native studio screenshot
-        run: xvfb-run -a -s "-screen 0 1440x960x24" target/release/oxyloops --screenshot target/studio.png
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          xvfb-run -a -s "-screen 0 1440x960x24" target/release/oxyloops --screenshot target/studio.png
+          test -s target/studio.png
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-studio-screenshot
           path: target/studio.png
+          if-no-files-found: error
