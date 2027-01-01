@@ -737,7 +737,7 @@ impl Audio {
             let _ = jobs.send(WorkerJob::Song(Box::new(song.clone())));
             self.send(Command::LiveNoteOn {
                 lane: lane.min(MAX_CHANNELS - 1) as u8,
-                pitch: pitch.min(23),
+                pitch: pitch.min(oxyloops_song::MAX_PITCH),
                 velocity: 100,
                 dry: true,
             });
@@ -747,7 +747,7 @@ impl Audio {
     pub fn audition_live(&self, lane: usize, pitch: u8, velocity: u8) {
         self.send(Command::AuditionNote {
             lane: lane.min(MAX_CHANNELS - 1) as u8,
-            pitch: pitch.min(23),
+            pitch: pitch.min(oxyloops_song::MAX_PITCH),
             velocity: velocity.min(100),
         });
     }
@@ -763,7 +763,7 @@ impl Audio {
     pub fn live_note_on(&self, lane: usize, pitch: u8, velocity: u8) {
         self.send(Command::LiveNoteOn {
             lane: lane.min(MAX_CHANNELS - 1) as u8,
-            pitch: pitch.min(23),
+            pitch: pitch.min(oxyloops_song::MAX_PITCH),
             velocity: velocity.min(100),
             dry: false,
         });
@@ -772,7 +772,7 @@ impl Audio {
     pub fn live_note_off(&self, lane: usize, pitch: u8) {
         self.send(Command::LiveNoteOff {
             lane: lane.min(MAX_CHANNELS - 1) as u8,
-            pitch: pitch.min(23),
+            pitch: pitch.min(oxyloops_song::MAX_PITCH),
         });
     }
 
@@ -880,10 +880,12 @@ mod tests {
             Some(Sample::from_wav("tone.wav".into(), &oxyloops_engine::wav(&[0.5; 2048])).unwrap());
         let ch_id = song.channels[0].id;
         song.patterns[0].notes_mut(ch_id).push(oxyloops_song::Note {
-            step: 0,
-            pitch: 0,
-            length: 1,
+            tick: 0,
+            pitch: oxyloops_song::ROOT_PITCH,
+            length: oxyloops_song::TICKS_PER_STEP as u32,
             velocity: 100,
+            pan: 0,
+            slide: false,
         });
         for (rate, channels) in [(48_000, 2), (48_000, 1), (44_100, 2), (96_000, 2)] {
             let mut engine = LiveEngine::new(song.clone());
@@ -906,10 +908,12 @@ fn device_smoke_test() {
     let mut song = Song::default();
     let ch_id = song.channels[0].id;
     song.patterns[0].notes_mut(ch_id).push(oxyloops_song::Note {
-        step: 0,
-        pitch: 0,
-        length: 1,
+        tick: 0,
+        pitch: oxyloops_song::ROOT_PITCH,
+        length: oxyloops_song::TICKS_PER_STEP as u32,
         velocity: 80,
+        pan: 0,
+        slide: false,
     });
     let output = Audio::new(true, &song);
     assert!(output.connected(), "No supported device");

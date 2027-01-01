@@ -4,8 +4,11 @@ use oxyloops_song::Sample;
 impl Studio {
     pub(super) fn sampler(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.heading("Sampler");
-            ui.colored_label(DIM, "  /  Source and playback region");
+            ui.heading("Instrument");
+            ui.colored_label(
+                DIM,
+                "  /  Sampler, DAHDSR envelope, choke groups & 3-Osc Synth",
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(accent("Import WAV…", LIME)).clicked()
                     && let Some(path) = rfd::FileDialog::new()
@@ -21,6 +24,8 @@ impl Studio {
             for (i, ch) in self.song.channels.iter().enumerate() {
                 let title = if ch.sample.is_some() {
                     format!("{}  •", ch.name)
+                } else if ch.generator == Generator::Synth {
+                    format!("{}  ~", ch.name)
                 } else {
                     ch.name.clone()
                 };
@@ -37,13 +42,65 @@ impl Studio {
                 }
             }
         });
-        ui.add_space(14.);
+        ui.add_space(10.);
         let index = self.channel.min(self.song.channels.len().saturating_sub(1));
-        let ch = &mut self.song.channels[index];
-        let color = COLORS[ch.color % 8];
-        let ch_name = ch.name.clone();
-        let is_drum = ch.generator.drum_voice().is_some();
-        let Some(sample) = &mut ch.sample else {
+        let used_groups: u32 = self
+            .song
+            .channels
+            .iter()
+            .fold(0, |acc, c| acc | (1u32 << c.cut) | (1u32 << c.cut_by));
+        let suggested_group = (1u8..=oxyloops_song::MAX_CHOKE_GROUP)
+            .find(|&g| used_groups & (1u32 << g) == 0)
+            .unwrap_or((index as u8 + 1).clamp(1, oxyloops_song::MAX_CHOKE_GROUP));
+        let ch_color = COLORS[self.song.channels[index].color % 8];
+        Frame::new()
+            .fill(BG)
+            .corner_radius(6.)
+            .inner_margin(8.)
+            .show(ui, |ui| {
+                let ch = &mut self.song.channels[index];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Choke group").strong().color(ch_color));
+                    ui.label("Cut");
+                    ui.add(DragValue::new(&mut ch.cut).range(0..=oxyloops_song::MAX_CHOKE_GROUP));
+                    ui.label("Cut by");
+                    ui.add(
+                        DragValue::new(&mut ch.cut_by).range(0..=oxyloops_song::MAX_CHOKE_GROUP),
+                    );
+                    ui.colored_label(DIM, "0 = Off");
+                    if ui
+                        .button("Cut self")
+                        .on_hover_text("Assign Cut and Cut by to the same choke group")
+                        .clicked()
+                    {
+                        let g = if ch.cut > 0 {
+                            ch.cut
+                        } else if ch.cut_by > 0 {
+                            ch.cut_by
+                        } else {
+                            suggested_group
+                        };
+                        ch.cut = g;
+                        ch.cut_by = g;
+                    }
+                    if (ch.cut > 0 || ch.cut_by > 0) && ui.button("Clear").clicked() {
+                        ch.cut = 0;
+                        ch.cut_by = 0;
+                    }
+                });
+            });
+
+        ui.add_space(12.);
+        let ch_name = self.song.channels[index].name.clone();
+        let ch_gen = self.song.channels[index].generator;
+        let is_drum = ch_gen.drum_voice().is_some();
+        let default_pitch = self.song.channels[index].default_pitch();
+        let has_sample = self.song.channels[index].sample.is_some();
+        if !has_sample {
+            if ch_gen == Generator::Synth {
+                self.synth_editor(ui, index);
+                return;
+            }
             Frame::new().fill(BG).corner_radius(8.).show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), 276.));
                 ui.vertical_centered(|ui| {
@@ -51,7 +108,7 @@ impl Studio {
                     ui.label(
                         RichText::new(format!("Drop a WAV to replace {ch_name}"))
                             .size(20.)
-                            .color(color),
+                            .color(ch_color),
                     );
                     ui.label("Mono or stereo    /    8–96 kHz    /    Up to 10 seconds");
                     ui.add_space(6.);
@@ -59,104 +116,165 @@ impl Studio {
                 });
             });
             return;
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&sample.name).strong().size(17.).color(color));
-            ui.colored_label(
-                DIM,
-                format!(
-                    "{} Hz   /   {}   /   {:.3} s",
-                    sample.rate,
-                    if sample.channels == 1 {
-                        "Mono"
-                    } else {
-                        "Stereo"
-                    },
-                    sample.frames() as f32 / sample.rate as f32
-                ),
-            );
-        });
-        ui.add_space(6.);
+        }
         let phase = self.audio.preview_phase();
         if phase.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        waveform(ui, sample, color, &mut self.trim_start, phase);
-        ui.add_space(8.);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("In");
-            ui.add(
-                DragValue::new(&mut sample.start)
-                    .range(0..=sample.end - 1)
-                    .suffix(" fr"),
-            );
-            ui.label("Out");
-            let frames = sample.frames();
-            ui.add(
-                DragValue::new(&mut sample.end)
-                    .range(sample.start + 1..=frames)
-                    .suffix(" fr"),
-            );
-            ui.separator();
-            ui.label("Fade in");
-            ui.add(
-                DragValue::new(&mut sample.fade_in)
-                    .range(0..=5000)
-                    .suffix(" ms"),
-            );
-            ui.label("Fade out");
-            ui.add(
-                DragValue::new(&mut sample.fade_out)
-                    .range(0..=5000)
-                    .suffix(" ms"),
-            );
-            ui.separator();
-            ui.label("Tune");
-            ui.add(DragValue::new(&mut ch.tune).range(-12..=12).suffix(" st"));
-            ui.toggle_value(&mut sample.reverse, "Reverse");
-        });
-        ui.add_space(12.);
         let mut audition = false;
         let mut remove = false;
-        ui.horizontal(|ui| {
-            audition = ui
-                .add_enabled(
-                    self.audio.connected() && !self.audio.status().0,
-                    accent("Audition region", color),
-                )
-                .clicked();
-            if ui.button("Reset region").clicked() {
-                sample.reset();
-            }
-            remove = ui.button("Restore synth").clicked();
-            let seconds = (sample.end - sample.start) as f32
-                / sample.rate as f32
-                / 2f32.powf(f32::from(ch.tune) / 12.);
-            ui.monospace(format!("{seconds:.3} s at root"));
-        });
-        ui.add_space(12.);
+        let ch = &mut self.song.channels[index];
+        let color = COLORS[ch.color % 8];
+        if let Some(sample) = &mut ch.sample {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&sample.name).strong().size(17.).color(color));
+                ui.colored_label(
+                    DIM,
+                    format!(
+                        "{} Hz   /   {}   /   {:.3} s",
+                        sample.rate,
+                        if sample.channels == 1 {
+                            "Mono"
+                        } else {
+                            "Stereo"
+                        },
+                        sample.frames() as f32 / sample.rate as f32
+                    ),
+                );
+            });
+            ui.add_space(4.);
+            waveform(ui, sample, color, &mut self.trim_start, phase);
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("In");
+                ui.add(
+                    DragValue::new(&mut sample.start)
+                        .range(0..=sample.end - 1)
+                        .suffix(" fr"),
+                );
+                ui.label("Out");
+                let frames = sample.frames();
+                ui.add(
+                    DragValue::new(&mut sample.end)
+                        .range(sample.start + 1..=frames)
+                        .suffix(" fr"),
+                );
+                ui.separator();
+                ui.label("Fade in");
+                ui.add(
+                    DragValue::new(&mut sample.fade_in)
+                        .range(0..=5000)
+                        .suffix(" ms"),
+                );
+                ui.label("Fade out");
+                ui.add(
+                    DragValue::new(&mut sample.fade_out)
+                        .range(0..=5000)
+                        .suffix(" ms"),
+                );
+                ui.separator();
+                ui.label("Tune");
+                ui.add(DragValue::new(&mut ch.tune).range(-12..=12).suffix(" st"));
+                ui.toggle_value(&mut sample.reverse, "Reverse");
+            });
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                audition = ui
+                    .add_enabled(
+                        self.audio.connected() && !self.audio.status().0,
+                        accent("Audition region", color),
+                    )
+                    .clicked();
+                if ui.button("Reset region").clicked() {
+                    sample.reset();
+                }
+                remove = ui.button("Restore synth").clicked();
+                let seconds = (sample.end - sample.start) as f32
+                    / sample.rate as f32
+                    / 2f32.powf(f32::from(ch.tune) / 12.);
+                ui.monospace(format!("{seconds:.3} s at root"));
+            });
+            ui.add_space(4.);
+        }
+        Frame::new()
+            .fill(BG)
+            .corner_radius(8.)
+            .inner_margin(8.)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let env = &mut ch.envelope;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("DAHDSR Amplitude Envelope")
+                            .strong()
+                            .color(color),
+                    );
+                    ui.checkbox(&mut env.enabled, "Enable envelope");
+                });
+                ui.add_space(4.);
+                super::synth::draw_envelope_curve(ui, env, color, 72.);
+                ui.add_space(4.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Del");
+                    ui.add(
+                        DragValue::new(&mut env.delay_ms)
+                            .range(0..=2000)
+                            .suffix(" ms"),
+                    );
+                    ui.label("Atk");
+                    ui.add(
+                        DragValue::new(&mut env.attack_ms)
+                            .range(0..=5000)
+                            .suffix(" ms"),
+                    );
+                    ui.label("Hold");
+                    ui.add(
+                        DragValue::new(&mut env.hold_ms)
+                            .range(0..=5000)
+                            .suffix(" ms"),
+                    );
+                    ui.label("Dec");
+                    ui.add(
+                        DragValue::new(&mut env.decay_ms)
+                            .range(0..=5000)
+                            .suffix(" ms"),
+                    );
+                    ui.label("Sus");
+                    ui.add(DragValue::new(&mut env.sustain).range(0..=100).suffix("%"));
+                    ui.label("Rel");
+                    ui.add(
+                        DragValue::new(&mut env.release_ms)
+                            .range(0..=5000)
+                            .suffix(" ms"),
+                    );
+                });
+            });
+        ui.add_space(6.);
         ui.colored_label(
             DIM,
             if is_drum {
-                "One-shot on 1-step hits    •    Longer notes in Piano roll gate playback. Stop transport to audition."
+                "One-shot on 1-step hits unless DAHDSR is enabled    •    Longer notes in Piano roll gate playback. Stop transport to audition."
             } else {
-                "Pitched    •    Lowest key plays at root. Note length limits playback. Stop transport to audition."
+                "Pitched    •    C4 plays at root. Note length gates playback; DAHDSR shapes attack, sustain & release. Stop transport to audition."
             },
         );
-        ui.colored_label(DIM,"Drag near either edge to trim. Edits leave the source WAV untouched. Save includes the full recording.");
+        ui.colored_label(
+            DIM,
+            "Drag near either edge to trim. Edits leave the source WAV untouched. Save includes the full recording.",
+        );
         if remove {
             ch.sample = None;
             self.audio.stop();
         }
         if audition {
-            self.audio.audition(&self.song, index, 0);
+            self.audio.audition(&self.song, index, default_pitch);
         }
     }
 }
 
 fn waveform(ui: &mut Ui, s: &mut Sample, color: C, left: &mut bool, phase: Option<f32>) {
     let (area, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 264.), Sense::click_and_drag());
+        ui.allocate_exact_size(vec2(ui.available_width(), 164.), Sense::click_and_drag());
     let plot = area.shrink2(vec2(12., 24.));
     let frames = s.frames();
     if (response.clicked() || response.dragged())

@@ -614,6 +614,13 @@ impl Studio {
                                     );
                                     let note_top = rect.top() + 17.5;
                                     let note_h = (rect.bottom() - 2. - note_top).max(4.);
+                                    let pat_ticks = pat_steps * oxyloops_song::TICKS_PER_STEP;
+                                    let clip_offset_ticks =
+                                        c.offset_steps * oxyloops_song::TICKS_PER_STEP;
+                                    let clip_len_ticks =
+                                        c.length_steps * oxyloops_song::TICKS_PER_STEP;
+                                    let px_per_tick =
+                                        px_per_step / oxyloops_song::TICKS_PER_STEP as f32;
                                     for (ch_i, ch) in self.song.channels.iter().enumerate() {
                                         let notes = pat.notes(ch.id);
                                         if notes.is_empty() {
@@ -625,19 +632,19 @@ impl Studio {
                                             ch_i as f32 / (self.song.channels.len() - 1) as f32
                                         };
                                         for n in notes {
-                                            let ns = usize::from(n.step);
-                                            let nl = usize::from(n.length).max(1);
+                                            let ns = n.tick as usize;
+                                            let nl = (n.length as usize).max(1);
                                             let mut tile_base = 0usize;
-                                            while tile_base < c.length_steps + pat_steps {
+                                            while tile_base < clip_len_ticks + pat_ticks {
                                                 let rel = tile_base as isize + ns as isize
-                                                    - c.offset_steps as isize;
+                                                    - clip_offset_ticks as isize;
                                                 let rel_end = rel + nl as isize;
-                                                if rel_end > 0 && rel < c.length_steps as isize {
+                                                if rel_end > 0 && rel < clip_len_ticks as isize {
                                                     let a = rel.max(0) as f32;
                                                     let b =
-                                                        rel_end.min(c.length_steps as isize) as f32;
-                                                    let nx0 = rect.left() + a * px_per_step;
-                                                    let nx1 = (rect.left() + b * px_per_step)
+                                                        rel_end.min(clip_len_ticks as isize) as f32;
+                                                    let nx0 = rect.left() + a * px_per_tick;
+                                                    let nx1 = (rect.left() + b * px_per_tick)
                                                         .max(nx0 + 2.);
                                                     let ny = note_top
                                                         + note_h * (1. - ch_y_frac).clamp(0., 1.);
@@ -647,7 +654,7 @@ impl Studio {
                                                         Stroke::new(1.5, tint.gamma_multiply(0.8)),
                                                     );
                                                 }
-                                                tile_base += pat_steps;
+                                                tile_base += pat_ticks;
                                             }
                                         }
                                     }

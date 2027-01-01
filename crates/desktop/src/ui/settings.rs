@@ -157,7 +157,7 @@ impl Studio {
                 ui.add_space(4.);
                 ui.colored_label(
                     DIM,
-                    "Piano roll / Bass & Keys — lower: Z S X D C V G B H N J M   •   upper: Q 2 W 3 E R 5 T 6 Y 7 U",
+                    "Piano roll / Bass, Keys & Synth — lower: Z S X D C V G B H N J M   •   upper: Q 2 W 3 E R 5 T 6 Y 7 U",
                 );
                 ui.colored_label(DIM, "Drums in Step mode — Z X C V B N");
             });

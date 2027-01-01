@@ -5,10 +5,14 @@ mod playlist;
 mod rack;
 mod sampler;
 mod settings;
+mod synth;
 use crate::audio::Audio;
 use eframe::egui::{Color32 as C, *};
 use oxyloops_engine::STEPS;
-use oxyloops_song::{Generator, MAX_CHANNELS, MAX_PATTERN_BARS, MAX_PATTERNS, MAX_SONG_BARS};
+use oxyloops_song::{
+    Generator, MAX_CHANNELS, MAX_PATTERN_BARS, MAX_PATTERNS, MAX_PITCH, MAX_SONG_BARS, ROOT_PITCH,
+    TICKS_PER_STEP,
+};
 pub(crate) use playlist::ClipDrag;
 use std::time::Duration;
 
@@ -94,6 +98,7 @@ fn typing_key_target(
     key: Key,
     channel: usize,
     pitched: bool,
+    base_pitch: u8,
     channel_count: usize,
 ) -> Option<(usize, u8)> {
     if !pitched {
@@ -106,9 +111,9 @@ fn typing_key_target(
             Key::N => 5,
             _ => return None,
         };
-        return (drum < channel_count).then_some((drum, 0));
+        return (drum < channel_count).then_some((drum, ROOT_PITCH));
     }
-    let pitch = match key {
+    let offset = match key {
         Key::Z => 0,
         Key::S => 1,
         Key::X => 2,
@@ -135,7 +140,7 @@ fn typing_key_target(
         Key::U => 23,
         _ => return None,
     };
-    Some((channel, pitch))
+    Some((channel, base_pitch.saturating_add(offset).min(MAX_PITCH)))
 }
 
 impl Studio {
@@ -165,6 +170,11 @@ impl Studio {
             return;
         }
         let ch_count = self.song.channels.len();
+        let base_pitch = self
+            .song
+            .channels
+            .get(self.channel)
+            .map_or(ROOT_PITCH, oxyloops_song::Channel::default_pitch);
         let events: Vec<_> = ctx.input(|i| {
             i.events
                 .iter()
@@ -190,7 +200,8 @@ impl Studio {
             if repeat || modifiers.command || modifiers.ctrl || modifiers.alt {
                 continue;
             }
-            if let Some((ch, pitch)) = typing_key_target(key, self.channel, pitched, ch_count)
+            if let Some((ch, pitch)) =
+                typing_key_target(key, self.channel, pitched, base_pitch, ch_count)
                 && let std::collections::hash_map::Entry::Vacant(slot) = self.held_keys.entry(key)
             {
                 slot.insert((ch, pitch));
@@ -304,7 +315,7 @@ impl Studio {
                     for (view, title) in [
                         (View::Arrange, "Arrange"),
                         (View::Library, "Library"),
-                        (View::Sampler, "Sampler"),
+                        (View::Sampler, "Instrument"),
                         (View::Mixer, "Mixer"),
                     ] {
                         let button = if self.view == view {
@@ -371,7 +382,7 @@ impl Studio {
                 ui.separator();
                 let hint=match self.view{
                     View::Arrange=>"Click lane to add   •   Drag to move (Shift-drag copies)   •   Drag edges to trim/tile   •   Right-click clip   •   Drag ruler for loop   •   F8 Browser",
-                    View::Sampler=>"Drop a WAV onto the selected channel. Saves include the complete source recording.",
+                    View::Sampler=>"Choke groups, DAHDSR envelopes, 3-Osc Synth, or drop a WAV onto the selected channel.",
                     View::Mixer=>"Select a channel header for inserts. Double-click a fader to reset it.",
                     View::Library=>"Preview plays the dry sample. Load replaces a channel or New channel appends one."
                 };
@@ -616,6 +627,10 @@ impl Studio {
                 if ui.button("Edit WAV").clicked() {
                     self.view = View::Sampler;
                 }
+            } else if ch.generator == Generator::Synth {
+                if ui.button("Edit synth").clicked() {
+                    self.view = View::Sampler;
+                }
             } else {
                 ui.label("Decay");
                 number(ui, &mut ch.decay, 1..=100);
@@ -760,12 +775,17 @@ impl Studio {
                 let y = 22. + row_h * i as f32;
                 let ch = &self.song.channels[i];
                 let ch_id = ch.id;
+                let default_pitch = ch.default_pitch();
+                let step_ticks = TICKS_PER_STEP as u32;
                 let color = COLORS[ch.color % 8];
                 let name = ch.name.clone();
-                let has_pr = self.song.patterns[pat_idx]
-                    .notes(ch_id)
-                    .iter()
-                    .any(|n| n.pitch != 0 || n.length > 1);
+                let has_pr = self.song.patterns[pat_idx].notes(ch_id).iter().any(|n| {
+                    n.pitch != default_pitch
+                        || n.length != step_ticks
+                        || n.tick % step_ticks != 0
+                        || n.slide
+                        || n.pan != 0
+                });
                 let held = self.held_keys.values().any(|&(l, _)| l == i);
                 let head = harea(0., y, 110., row_h - 3.);
                 let bg = if held {
@@ -777,7 +797,7 @@ impl Studio {
                 };
                 if tile(ui, head, ("rhead", i), bg).clicked() {
                     self.channel = i;
-                    self.audio.audition_live(i, 0, self.velocity);
+                    self.audio.audition_live(i, default_pitch, self.velocity);
                 }
                 ui.painter()
                     .rect_filled(harea(0., y + 3., 4., row_h - 9.), 2., color);
@@ -849,16 +869,19 @@ impl Studio {
                             11.,
                         );
                     }
+                    let step_ticks = TICKS_PER_STEP as u32;
                     for i in 0..ch_count {
                         let y = 22. + row_h * i as f32;
                         let ch_id = self.song.channels[i].id;
+                        let ch_default_pitch = self.song.channels[i].default_pitch();
                         let color = COLORS[self.song.channels[i].color % 8];
                         for step in 0..total_steps {
                             let cell = garea(step as f32 * step_w, y, step_w - 4., row_h - 3.);
+                            let step_tick = (step * TICKS_PER_STEP) as u32;
                             let active = self.song.patterns[pat_idx]
                                 .notes(ch_id)
                                 .iter()
-                                .any(|n| usize::from(n.step) == step);
+                                .any(|n| n.tick == step_tick);
                             let bg = if active {
                                 color
                             } else if (step / 4) % 2 == 0 {
@@ -868,15 +891,16 @@ impl Studio {
                             };
                             if tile(ui, cell, ("s", i, step), bg).clicked() {
                                 self.channel = i;
-                                self.toggle_note(step as u16, 0, 1);
+                                self.toggle_note(step as u16, ch_default_pitch, 1);
                                 if !active {
-                                    self.audio.audition_live(i, 0, self.velocity);
+                                    self.audio.audition_live(i, ch_default_pitch, self.velocity);
                                 }
                             }
                         }
                     }
                     let vel_y = 22. + row_h * ch_count as f32 + 6.;
                     for step in 0..total_steps {
+                        let step_tick = (step * TICKS_PER_STEP) as u32;
                         let rect = garea(step as f32 * step_w, vel_y, step_w - 4., vel_h);
                         let resp = ui.interact(
                             rect,
@@ -892,7 +916,7 @@ impl Studio {
                             for n in self.song.patterns[pat_idx]
                                 .notes_mut(selected_ch_id)
                                 .iter_mut()
-                                .filter(|n| usize::from(n.step) == step)
+                                .filter(|n| (step_tick..step_tick + step_ticks).contains(&n.tick))
                             {
                                 n.velocity = value;
                             }
@@ -901,7 +925,7 @@ impl Studio {
                         if let Some(v) = self.song.patterns[pat_idx]
                             .notes(selected_ch_id)
                             .iter()
-                            .filter(|n| usize::from(n.step) == step)
+                            .filter(|n| (step_tick..step_tick + step_ticks).contains(&n.tick))
                             .map(|n| n.velocity)
                             .max()
                         {
@@ -935,17 +959,14 @@ impl Studio {
         let ch_idx = self.channel;
         let ch_id = self.song.channels[ch_idx].id;
         let color = COLORS[self.song.channels[ch_idx].color % 8];
-        let base_octave = if self.song.channels[ch_idx].generator == Generator::Bass {
-            2
-        } else {
-            4
-        };
+        let base_pitch = self.song.channels[ch_idx].default_pitch();
         let rows = 24u8;
         let row_h = 16.;
         let vel_h = 56.;
         let key_w = 68.;
         let step_w = ((ui.available_width() - key_w - 14.) / 16.).max(32.);
         let grid_w = step_w * total_steps as f32;
+        let step_ticks = TICKS_PER_STEP as u32;
 
         ui.horizontal_top(|ui| {
             let (kr, _) = ui.allocate_exact_size(
@@ -956,7 +977,7 @@ impl Studio {
                 Rect::from_min_size(kr.min + vec2(x, y), vec2(width, height))
             };
             for row in 0..rows {
-                let pitch = rows - 1 - row;
+                let pitch = base_pitch.saturating_add(rows - 1 - row).min(MAX_PITCH);
                 let y = 22. + row_h * f32::from(row);
                 let key = karea(0., y, key_w - 6., row_h - 1.);
                 let idx = (pitch % 12) as usize;
@@ -979,7 +1000,7 @@ impl Studio {
                 label(
                     ui,
                     key,
-                    format!("{name}{}", base_octave + pitch / 12),
+                    format!("{name}{}", (i32::from(pitch) / 12) - 1),
                     if held {
                         BG
                     } else if sharp {
@@ -1030,16 +1051,17 @@ impl Studio {
                         );
                     }
                     for row in 0..rows {
-                        let pitch = rows - 1 - row;
+                        let pitch = base_pitch.saturating_add(rows - 1 - row).min(MAX_PITCH);
                         let idx = (pitch % 12) as usize;
                         let sharp = [1, 3, 6, 8, 10].contains(&idx);
                         let y = 22. + row_h * f32::from(row);
                         for step in 0..total_steps {
+                            let step_tick = (step * TICKS_PER_STEP) as u32;
                             let cell = garea(step as f32 * step_w, y, step_w - 1., row_h - 1.);
                             let active = self.song.patterns[pat_idx]
                                 .notes(ch_id)
                                 .iter()
-                                .any(|n| n.covers(step as u16, pitch));
+                                .any(|n| n.covers(step_tick, pitch));
                             let bg = if active {
                                 color
                             } else if sharp {
@@ -1059,6 +1081,7 @@ impl Studio {
                     }
                     let vel_y = 22. + row_h * rows as f32 + 6.;
                     for step in 0..total_steps {
+                        let step_tick = (step * TICKS_PER_STEP) as u32;
                         let rect = garea(step as f32 * step_w, vel_y, step_w - 4., vel_h);
                         let resp = ui.interact(
                             rect,
@@ -1074,7 +1097,7 @@ impl Studio {
                             for n in self.song.patterns[pat_idx]
                                 .notes_mut(ch_id)
                                 .iter_mut()
-                                .filter(|n| usize::from(n.step) == step)
+                                .filter(|n| (step_tick..step_tick + step_ticks).contains(&n.tick))
                             {
                                 n.velocity = value;
                             }
@@ -1083,7 +1106,7 @@ impl Studio {
                         if let Some(v) = self.song.patterns[pat_idx]
                             .notes(ch_id)
                             .iter()
-                            .filter(|n| usize::from(n.step) == step)
+                            .filter(|n| (step_tick..step_tick + step_ticks).contains(&n.tick))
                             .map(|n| n.velocity)
                             .max()
                         {
@@ -1144,7 +1167,7 @@ mod tests {
         app.editor_mode = EditorMode::PianoRoll;
         let pat2 = app.song.add_pattern(2).unwrap();
         app.pattern = pat2;
-        app.toggle_note(20, 7, 4);
+        app.toggle_note(20, 43, 4);
         app.song.validate().unwrap();
         assert_eq!(app.song.patterns[pat2].steps(), 32);
         app.song.resize_pattern_bars(pat2, 1);
@@ -1155,10 +1178,10 @@ mod tests {
         // Switch drum channel into Piano roll and add a pitched hit.
         app.channel = 0;
         app.pattern = 0;
-        app.toggle_note(0, 5, 1);
+        app.toggle_note(0, ROOT_PITCH + 5, 1);
         assert_eq!(
             app.song.patterns[0].notes(app.song.channels[0].id)[0].pitch,
-            5
+            ROOT_PITCH + 5
         );
         app.song.validate().unwrap();
 
@@ -1227,7 +1250,7 @@ mod tests {
             vec![key_event(Key::Z, true, Modifiers::NONE)],
         );
         assert_eq!(undo, None);
-        assert_eq!(app.held_keys.get(&Key::Z), Some(&(0, 0)));
+        assert_eq!(app.held_keys.get(&Key::Z), Some(&(0, ROOT_PITCH)));
         assert_eq!(app.song, original);
 
         run_ui(
@@ -1252,7 +1275,7 @@ mod tests {
             &mut app,
             vec![key_event(Key::X, true, Modifiers::NONE)],
         );
-        assert_eq!(app.held_keys.get(&Key::X), Some(&(1, 0)));
+        assert_eq!(app.held_keys.get(&Key::X), Some(&(1, ROOT_PITCH)));
         assert_eq!(app.song, original);
     }
 
@@ -1289,19 +1312,23 @@ mod tests {
         app.song.patterns[0].tracks.insert(
             kick,
             vec![oxyloops_song::Note {
-                step: 0,
-                pitch: 0,
-                length: 1,
+                tick: 0,
+                pitch: ROOT_PITCH,
+                length: TICKS_PER_STEP as u32,
                 velocity: 90,
+                pan: 0,
+                slide: false,
             }],
         );
         app.song.patterns[0].tracks.insert(
             snare,
             vec![oxyloops_song::Note {
-                step: 4,
-                pitch: 0,
-                length: 1,
+                tick: 4 * TICKS_PER_STEP as u32,
+                pitch: ROOT_PITCH,
+                length: TICKS_PER_STEP as u32,
                 velocity: 85,
+                pan: 0,
+                slide: false,
             }],
         );
 
@@ -1402,5 +1429,52 @@ mod tests {
 
         run_ui(&ctx, &mut app, vec![f8]);
         assert!(!app.browser_open);
+    }
+
+    #[test]
+    fn synth_channel_and_dahdsr_sampler_ui_workflow() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+
+        // Add a 3-Osc Synth channel and render Instrument (Synth) + Arrange (Edit synth).
+        let synth_idx = app.song.add_channel(Generator::Synth).unwrap();
+        app.channel = synth_idx;
+        let (patch, env) = oxyloops_song::synth::SynthPreset::PluckLead.apply();
+        app.song.channels[synth_idx].synth = patch;
+        app.song.channels[synth_idx].envelope = env;
+        app.song.channels[synth_idx].cut = 2;
+        app.song.channels[synth_idx].cut_by = 2;
+
+        app.view = View::Sampler;
+        run_ui(&ctx, &mut app, vec![]);
+        app.view = View::Arrange;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Configure a sampled channel with DAHDSR envelope and choke group 1.
+        let wav = oxyloops_engine::wav(&[0.25; 1200]);
+        let sample = oxyloops_song::Sample::from_wav("synth_kick.wav".into(), &wav).unwrap();
+        app.song.channels[0].sample = Some(sample);
+        app.song.channels[0].cut = 1;
+        app.song.channels[0].cut_by = 1;
+        app.song.channels[0].envelope = oxyloops_song::synth::Envelope {
+            enabled: true,
+            delay_ms: 10,
+            attack_ms: 25,
+            hold_ms: 40,
+            decay_ms: 180,
+            sustain: 65,
+            release_ms: 120,
+        };
+        app.channel = 0;
+        app.view = View::Sampler;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Validate and round-trip through v6 JSON.
+        app.song.validate().unwrap();
+        let bytes = app.song.save();
+        let loaded = oxyloops_song::Song::load(&bytes).unwrap();
+        assert_eq!(loaded, app.song);
+        assert_eq!(loaded.version(), 6);
     }
 }

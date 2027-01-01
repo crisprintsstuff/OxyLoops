@@ -11,17 +11,29 @@ use std::{
 
 fn main() {
     let mut song = Song::default();
+    if std::env::args().any(|arg| arg == "--synth") {
+        song.channels[6] =
+            oxyloops_song::Channel::new(song.channels[6].id, oxyloops_song::Generator::Synth);
+        song.channels[7] =
+            oxyloops_song::Channel::new(song.channels[7].id, oxyloops_song::Generator::Synth);
+        let (sub, sub_env) = oxyloops_song::synth::SynthPreset::SubBass.apply();
+        song.channels[6].synth = sub;
+        song.channels[6].envelope = sub_env;
+    }
     song.patterns.clear();
     song.clips.clear();
     for p in 0..4 {
         let pat_idx = song.add_pattern(1).unwrap();
         for ch in &song.channels {
+            let pitch = ch.default_pitch();
             let notes = (0..16)
                 .map(|step| Note {
-                    step,
-                    pitch: 0,
-                    length: 1,
+                    tick: step * oxyloops_song::TICKS_PER_STEP as u32,
+                    pitch,
+                    length: oxyloops_song::TICKS_PER_STEP as u32,
                     velocity: 100,
+                    pan: 0,
+                    slide: false,
                 })
                 .collect();
             song.patterns[pat_idx].tracks.insert(ch.id, notes);
