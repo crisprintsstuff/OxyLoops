@@ -91,3 +91,20 @@ even while another track is soloed, and keep automation quantized to `BLOCK = 25
 frames for live-to-offline parity (`< 1e-4`). Benchmark `render_timing` dry,
 `--effects`, `--synth` and `--mixer`. Keep `selected_auto_clip`, `auto_drag` and
 `eq_band` strictly session-only (outside project JSON).
+
+## MIDI, audio recording, bundles and CI (v8)
+
+Read RFC 0009 before changing `crates/song/src/{midi,bundle,sample}.rs`,
+`crates/desktop/src/{midi,recovery,audio}.rs`, `ui/settings.rs`, or
+`.github/workflows/ci.yml`. Preserve lossless v1–v7 migration into version 8
+JSON (`audio_assets`, `audio_clips`, `midi_mappings`). Keep `AudioClip`
+rendering shared via `audio_clip_frame` on the straight grid (`swing = 0`),
+keep `InputRing` capture lock-free/zero-allocation in the CPAL input callback,
+keep the metronome click live-only (excluded from offline renders/meters),
+and keep ZIP bundle extraction strictly sandboxed (no host paths, no `..`,
+CRC-32 verified, bounded inflate). Never overwrite existing files during stem
+or MIDI export. Keep MIDI ports, channel filter, Thru, quantize, recording arm
+and audio-clip UI selection strictly session-only (outside project JSON).
+Benchmark `render_timing` dry, `--effects`, `--synth`, `--mixer` and
+`--audio-clips`.
+

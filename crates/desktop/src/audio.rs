@@ -34,6 +34,7 @@ pub struct DeviceInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioConfig {
     pub device: Option<String>,
+    pub input_device: Option<String>,
     pub buffer_frames: Option<u32>,
 }
 
@@ -633,8 +634,250 @@ fn open_session(
     })
 }
 
+const REC_RING_CAP: usize = 131_072;
+
+/// Wait-free single-producer/single-consumer sample ring buffer for CPAL input capture.
+/// Fixed backing storage is allocated once off the audio thread; the input callback performs
+/// zero allocations and takes zero locks.
+struct InputRing {
+    samples: Box<[AtomicU32]>,
+    write: AtomicUsize,
+    read: AtomicUsize,
+    dropped: AtomicU64,
+    peak_bits: AtomicU32,
+}
+
+impl InputRing {
+    fn new(cap: usize) -> Self {
+        let samples: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            samples: samples.into_boxed_slice(),
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            peak_bits: AtomicU32::new(0),
+        }
+    }
+
+    fn cap(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn push_slice(&self, data: &[f32]) {
+        let cap = self.cap();
+        if cap == 0 {
+            return;
+        }
+        let mut w = self.write.load(Ordering::Relaxed);
+        let r = self.read.load(Ordering::Acquire);
+        let mut peak = 0f32;
+        let mut dropped = 0u64;
+        for &raw in data {
+            let s = if raw.is_finite() {
+                raw.clamp(-1., 1.)
+            } else {
+                0.
+            };
+            peak = peak.max(s.abs());
+            if w.wrapping_sub(r) >= cap {
+                dropped += 1;
+            } else {
+                self.samples[w % cap].store(s.to_bits(), Ordering::Relaxed);
+                w = w.wrapping_add(1);
+            }
+        }
+        self.write.store(w, Ordering::Release);
+        if dropped > 0 {
+            self.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
+        if peak > 0. {
+            self.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn pop_into(&self, dst: &mut Vec<f32>, max_total: usize) -> usize {
+        let cap = self.cap();
+        if cap == 0 {
+            return 0;
+        }
+        let mut r = self.read.load(Ordering::Relaxed);
+        let w = self.write.load(Ordering::Acquire);
+        let mut moved = 0usize;
+        while r != w {
+            if dst.len() < max_total {
+                dst.push(f32::from_bits(
+                    self.samples[r % cap].load(Ordering::Relaxed),
+                ));
+                moved += 1;
+            }
+            r = r.wrapping_add(1);
+        }
+        self.read.store(r, Ordering::Release);
+        moved
+    }
+
+    fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed))
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordedTake {
+    pub asset: oxyloops_song::AudioAsset,
+    pub dropped_samples: u64,
+}
+
+fn finalize_recording(
+    samples: Vec<f32>,
+    rate: u32,
+    channels: u16,
+    dropped_samples: u64,
+    name: String,
+) -> Result<RecordedTake, String> {
+    if samples.is_empty() || channels == 0 || rate == 0 {
+        return Err("No audio was captured".into());
+    }
+    let ch = usize::from(channels);
+    let max_samples = oxyloops_song::MAX_AUDIO_SECS * rate as usize * ch;
+    let clamped_len = (samples.len().min(max_samples) / ch) * ch;
+    if clamped_len == 0 {
+        return Err("Captured audio was empty".into());
+    }
+    let pcm: Vec<i16> = samples[..clamped_len]
+        .iter()
+        .map(|&s| {
+            let v = if s.is_finite() { s.clamp(-1., 1.) } else { 0. };
+            (v * 32767.).round() as i16
+        })
+        .collect();
+    let asset = oxyloops_song::AudioAsset::from_pcm_i16(0, name, rate, channels, pcm)?;
+    Ok(RecordedTake {
+        asset,
+        dropped_samples,
+    })
+}
+
+fn select_input_device(requested: Option<&str>) -> Result<(cpal::Device, String), String> {
+    let host = cpal::default_host();
+    if let Some(target) = requested {
+        let devices = host.input_devices().map_err(|e| e.to_string())?;
+        for device in devices {
+            if let Ok(name) = device.name()
+                && name == target
+            {
+                return Ok((device, name));
+            }
+        }
+        return Err(format!("Input device \"{target}\" is unavailable"));
+    }
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "No default input device".to_string())?;
+    let name = device.name().unwrap_or_else(|_| "Default input".into());
+    Ok((device, name))
+}
+
+fn build_input_stream<T: SizedSample + 'static>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    ring: Arc<InputRing>,
+    to_f32: fn(T) -> f32,
+) -> Result<Stream, cpal::BuildStreamError> {
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            let mut stack = [0f32; 256];
+            for chunk in data.chunks(stack.len()) {
+                for (dst, &s) in stack.iter_mut().zip(chunk) {
+                    *dst = to_f32(s);
+                }
+                ring.push_slice(&stack[..chunk.len()]);
+            }
+        },
+        |_| {},
+        None,
+    )
+}
+
+struct InputSession {
+    _stream: Stream,
+    ring: Arc<InputRing>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<Vec<f32>>>,
+    rate: u32,
+    channels: u16,
+}
+
+impl InputSession {
+    fn open(requested: Option<&str>) -> Result<Self, String> {
+        let (device, _name) = select_input_device(requested)?;
+        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let format = supported.sample_format();
+        let mut cfg = supported.config();
+        let channels = cfg.channels.clamp(1, 2);
+        cfg.channels = channels;
+        let rate = cfg.sample_rate.0.clamp(8_000, 96_000);
+        let ring = Arc::new(InputRing::new(REC_RING_CAP));
+        let stream = match format {
+            SampleFormat::F32 => build_input_stream::<f32>(&device, &cfg, ring.clone(), |s| s),
+            SampleFormat::I16 => {
+                build_input_stream::<i16>(&device, &cfg, ring.clone(), |s| f32::from(s) / 32768.)
+            }
+            SampleFormat::U16 => build_input_stream::<u16>(&device, &cfg, ring.clone(), |s| {
+                (f32::from(s) - 32768.) / 32768.
+            }),
+            SampleFormat::I32 => build_input_stream::<i32>(&device, &cfg, ring.clone(), |s| {
+                (s as f64 / 2_147_483_648.) as f32
+            }),
+            other => {
+                return Err(format!("Unsupported input sample format: {other:?}"));
+            }
+        }
+        .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let w_shutdown = shutdown.clone();
+        let w_ring = ring.clone();
+        let max_total = oxyloops_song::MAX_AUDIO_SECS * rate as usize * usize::from(channels);
+        let worker = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            while !w_shutdown.load(Ordering::Relaxed) {
+                if w_ring.pop_into(&mut captured, max_total) == 0 {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
+            w_ring.pop_into(&mut captured, max_total);
+            captured
+        });
+        Ok(Self {
+            _stream: stream,
+            ring,
+            shutdown,
+            worker: Some(worker),
+            rate,
+            channels,
+        })
+    }
+
+    fn finish(mut self, name: String) -> Result<RecordedTake, String> {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let samples = self
+            .worker
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        finalize_recording(samples, self.rate, self.channels, self.ring.dropped(), name)
+    }
+}
+
 pub struct Audio {
     session: Option<StreamSession>,
+    input: Option<InputSession>,
     config: AudioConfig,
 }
 
@@ -655,12 +898,32 @@ impl Audio {
         out
     }
 
+    pub fn list_input_devices() -> Vec<DeviceInfo> {
+        let host = cpal::default_host();
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
+        let Ok(devices) = host.input_devices() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for device in devices {
+            if let Ok(name) = device.name() {
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                out.push(DeviceInfo { name, is_default });
+            }
+        }
+        out
+    }
+
     pub fn new(enabled: bool, initial_song: &Song) -> Self {
         let config = AudioConfig::default();
         let session = enabled
             .then(|| open_session(&config, initial_song, (false, 0)).ok())
             .flatten();
-        Self { session, config }
+        Self {
+            session,
+            input: None,
+            config,
+        }
     }
 
     pub fn reconnect(
@@ -824,6 +1087,31 @@ impl Audio {
             let _ = jobs.send(WorkerJob::Preview(None));
         }
     }
+
+    pub fn set_metronome(&self, on: bool) {
+        self.send(Command::SetMetronome(on));
+    }
+
+    pub fn start_recording(&mut self, device: Option<&str>) -> Result<(), String> {
+        if self.input.is_some() {
+            return Ok(());
+        }
+        let session = InputSession::open(device)?;
+        self.input = Some(session);
+        Ok(())
+    }
+
+    pub fn stop_recording(&mut self, name: String) -> Option<Result<RecordedTake, String>> {
+        self.input.take().map(|session| session.finish(name))
+    }
+
+    pub fn is_recording_audio(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub fn input_peak(&self) -> f32 {
+        self.input.as_ref().map_or(0., |s| s.ring.take_peak())
+    }
 }
 
 #[cfg(test)]
@@ -871,6 +1159,24 @@ mod tests {
         assert_eq!(*returned, 99);
         assert!(box_.is_empty());
         assert!(box_.try_post(Box::new(44)).is_ok());
+    }
+
+    #[test]
+    fn input_ring_wraps_counts_overflow_and_finalizes_asset() {
+        let ring = InputRing::new(4);
+        ring.push_slice(&[0.25, -0.5, 0.75, 0.1, 0.99]);
+        assert_eq!(ring.dropped(), 1);
+        assert!((ring.take_peak() - 0.99).abs() < 1e-5);
+        assert_eq!(ring.take_peak(), 0.);
+        let mut out = Vec::new();
+        assert_eq!(ring.pop_into(&mut out, 16), 4);
+        assert_eq!(out, vec![0.25, -0.5, 0.75, 0.1]);
+
+        let take = finalize_recording(out, 48_000, 2, 1, "Take 1".into()).unwrap();
+        assert_eq!(take.dropped_samples, 1);
+        assert_eq!(take.asset.frames(), 2);
+        assert_eq!(take.asset.channels, 2);
+        assert!(finalize_recording(Vec::new(), 48_000, 2, 0, "Empty".into()).is_err());
     }
 
     #[test]

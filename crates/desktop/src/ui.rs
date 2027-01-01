@@ -15,8 +15,8 @@ use oxyloops_song::{
     TICKS_PER_STEP,
 };
 pub(crate) use pianoroll::{NoteLane, PrDrag};
-pub(crate) use playlist::{AutoDrag, ClipDrag};
-use std::time::Duration;
+pub(crate) use playlist::{AudioDrag, AutoDrag, ClipDrag};
+use std::time::{Duration, Instant};
 
 const BG: C = C::from_rgb(16, 17, 22);
 const PANEL: C = C::from_rgb(27, 29, 37);
@@ -155,11 +155,12 @@ impl Studio {
                 .is_some_and(|c| c.generator.is_pitched_default())
     }
 
-    fn handle_typing_keys(&mut self, ctx: &Context) {
+    fn handle_typing_keys(&mut self, ctx: &Context, phase: f32) {
         let allow = self.typing_keys
             && !ctx.wants_keyboard_input()
             && !self.close_prompt
             && !self.audio_modal
+            && self.recovery_prompt.is_none()
             && self.job.is_none();
         let lost_focus = ctx.input(|i| {
             i.events
@@ -196,6 +197,7 @@ impl Studio {
             if !pressed {
                 if let Some((ch, pitch)) = self.held_keys.remove(&key) {
                     self.audio.live_note_off(ch, pitch);
+                    self.record_note_off(ch, pitch, phase);
                 }
                 continue;
             }
@@ -208,6 +210,101 @@ impl Studio {
             {
                 slot.insert((ch, pitch));
                 self.audio.live_note_on(ch, pitch, self.velocity);
+                self.record_note_on(ch, pitch, self.velocity, phase);
+            }
+        }
+    }
+
+    fn handle_midi_input(&mut self, phase: f32) {
+        use oxyloops_song::{
+            MAX_MIDI_MAPPINGS,
+            midi::{MidiCcMapping, MidiMessage, midi_velocity_to_note},
+        };
+        let events = self.midi.drain();
+        if events.is_empty() {
+            return;
+        }
+        self.midi_activity = Some(Instant::now());
+        for msg in events {
+            match msg {
+                MidiMessage::NoteOn {
+                    channel,
+                    pitch,
+                    velocity,
+                } => {
+                    if !self.midi_config.accepts_channel(channel) {
+                        continue;
+                    }
+                    let vel = midi_velocity_to_note(velocity);
+                    self.audio.live_note_on(self.channel, pitch, vel);
+                    self.record_note_on(self.channel, pitch, vel, phase);
+                    if self.midi_config.midi_thru {
+                        self.midi.send_output(msg);
+                    }
+                }
+                MidiMessage::NoteOff { channel, pitch } => {
+                    if !self.midi_config.accepts_channel(channel) {
+                        continue;
+                    }
+                    self.audio.live_note_off(self.channel, pitch);
+                    self.record_note_off(self.channel, pitch, phase);
+                    if self.midi_config.midi_thru {
+                        self.midi.send_output(msg);
+                    }
+                }
+                MidiMessage::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                } => {
+                    if !self.midi_config.accepts_channel(channel) {
+                        continue;
+                    }
+                    if let Some(target) = self.midi_learn_target.take() {
+                        if let Some(existing) = self
+                            .song
+                            .midi_mappings
+                            .iter_mut()
+                            .find(|m| m.cc == controller && m.midi_channel == Some(channel))
+                        {
+                            existing.target = target;
+                        } else if self.song.midi_mappings.len() < MAX_MIDI_MAPPINGS {
+                            self.song.midi_mappings.push(MidiCcMapping {
+                                cc: controller,
+                                midi_channel: Some(channel),
+                                target,
+                            });
+                        }
+                        self.midi_notice = format!("Learned CC {controller} (Ch {})", channel + 1);
+                    } else {
+                        let norm = f32::from(value) / 127.;
+                        let targets: Vec<_> = self
+                            .song
+                            .midi_mappings
+                            .iter()
+                            .filter(|m| {
+                                m.cc == controller && m.midi_channel.is_none_or(|c| c == channel)
+                            })
+                            .map(|m| m.target)
+                            .collect();
+                        for t in targets {
+                            self.song.apply_normalized_target(t, norm);
+                        }
+                    }
+                    if self.midi_config.midi_thru {
+                        self.midi.send_output(msg);
+                    }
+                }
+                MidiMessage::Start | MidiMessage::Continue => {
+                    let (playing, _) = self.audio.status();
+                    if !playing {
+                        self.toggle_transport_play();
+                    }
+                }
+                MidiMessage::Stop => {
+                    self.stop_transport();
+                }
+                MidiMessage::PitchBend { .. } | MidiMessage::Clock => {}
             }
         }
     }
@@ -218,7 +315,15 @@ impl Studio {
         let mut history = None;
         let meters_decaying =
             self.view == View::Mixer && self.meter.iter().flatten().any(|&v| v > 0.001);
-        if playing || !self.held_keys.is_empty() || meters_decaying {
+        let midi_lit = self
+            .midi_activity
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        if playing
+            || !self.held_keys.is_empty()
+            || meters_decaying
+            || self.audio.is_recording_audio()
+            || midi_lit
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.job.is_none()
@@ -226,11 +331,22 @@ impl Studio {
             && let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
             if path.is_dir() {
                 if !self.browser_open {
                     self.view = View::Library;
                 }
                 self.library.browse(path);
+            } else if matches!(ext.as_str(), "json" | "zip") {
+                self.load(path);
+            } else if matches!(ext.as_str(), "mid" | "midi") {
+                self.import_midi(path);
+            } else if ext == "wav" && crate::wav_duration_exceeds_10s(&path) {
+                self.import_audio_asset(path);
             } else {
                 self.import_wav(path)
             }
@@ -238,11 +354,12 @@ impl Studio {
         if !ctx.wants_keyboard_input()
             && !self.close_prompt
             && !self.audio_modal
+            && self.recovery_prompt.is_none()
             && self.job.is_none()
         {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::Space) {
-                    self.audio.toggle()
+                    self.toggle_transport_play()
                 }
                 if i.consume_key(Modifiers::NONE, Key::F8) {
                     if self.view == View::Library {
@@ -339,6 +456,9 @@ impl Studio {
                     } else if let Some(auto_id) = self.selected_auto_clip {
                         self.song.remove_auto_clip(auto_id);
                         self.selected_auto_clip = None;
+                    } else if let Some(ac_id) = self.selected_audio_clip {
+                        self.song.remove_audio_clip(ac_id);
+                        self.selected_audio_clip = None;
                     } else if let Some(clip_id) = self.selected_clip {
                         self.song.clips.retain(|c| c.id != clip_id);
                         self.selected_clip = None;
@@ -351,7 +471,8 @@ impl Studio {
                 }
             });
         }
-        self.handle_typing_keys(ctx);
+        self.handle_typing_keys(ctx, phase);
+        self.handle_midi_input(phase);
         TopBottomPanel::top("title")
             .exact_height(61.)
             .show(ctx, |ui| {
@@ -370,14 +491,21 @@ impl Studio {
                     ui.add_space(12.);
                     if ui.button("Open…").clicked()
                         && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("OxyLoops", &["json"])
+                            .add_filter("OxyLoops", &["json", "zip"])
                             .pick_file()
                     {
                         self.load(path)
                     }
-                    if ui.button("Save as…").clicked() {
-                        self.save(false)
-                    }
+                    ui.menu_button("Save", |ui| {
+                        if ui.button("Project JSON (.json)…").clicked() {
+                            ui.close_menu();
+                            self.save(false);
+                        }
+                        if ui.button("Project Bundle (.oxyloops.zip)…").clicked() {
+                            ui.close_menu();
+                            self.save_bundle();
+                        }
+                    });
                     ui.separator();
                     let browser_active = self.browser_open && self.view != View::Library;
                     let browser_btn = if browser_active {
@@ -431,7 +559,11 @@ impl Studio {
                         self.audio_modal = !self.audio_modal;
                         if self.audio_modal {
                             self.audio_devices = Audio::list_devices();
+                            self.input_devices = Audio::list_input_devices();
+                            self.midi_inputs = self.midi.list_inputs();
+                            self.midi_outputs = self.midi.list_outputs();
                             self.audio_notice.clear();
+                            self.midi_notice.clear();
                         }
                     }
                     if self.saved != self.song && ui.available_width() > 430. {
@@ -439,12 +571,26 @@ impl Studio {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(9.);
-                        if ui
-                            .add_enabled(self.job.is_none(), accent("Export song WAV", LIME))
-                            .clicked()
-                        {
-                            self.save(true)
-                        }
+                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                            menu::menu_custom_button(ui, accent("Export", LIME), |ui| {
+                                if ui.button("Master WAV (.wav)…").clicked() {
+                                    ui.close_menu();
+                                    self.save(true);
+                                }
+                                if ui.button("Mixer Stems (.zip)…").clicked() {
+                                    ui.close_menu();
+                                    self.export_stems_zip();
+                                }
+                                if ui.button("Mixer Stems (folder)…").clicked() {
+                                    ui.close_menu();
+                                    self.export_stems_folder();
+                                }
+                                if ui.button("MIDI file (.mid)…").clicked() {
+                                    ui.close_menu();
+                                    self.export_midi(None);
+                                }
+                            });
+                        });
                         if ui
                             .add_enabled(!self.history.future.is_empty(), Button::new("Redo"))
                             .clicked()
@@ -489,12 +635,16 @@ impl Studio {
                     };
                     if ui
                         .add(Button::new(RichText::new(text).monospace().size(12.).color(DIM)).frame(false))
-                        .on_hover_text("Open Audio settings")
+                        .on_hover_text("Open Audio & MIDI settings")
                         .clicked()
                     {
                         self.audio_modal = true;
                         self.audio_devices = Audio::list_devices();
+                        self.input_devices = Audio::list_input_devices();
+                        self.midi_inputs = self.midi.list_inputs();
+                        self.midi_outputs = self.midi.list_outputs();
                         self.audio_notice.clear();
+                        self.midi_notice.clear();
                     }
                     if stats.connected && stats.xruns > 0 {
                         ui.colored_label(COLORS[1], format!("Xruns: {}", stats.xruns));
@@ -525,11 +675,45 @@ impl Studio {
                                     )
                                     .clicked()
                                 {
-                                    self.audio.toggle()
+                                    self.toggle_transport_play()
                                 }
                                 if ui.button("Stop").clicked() {
-                                    self.audio.stop()
+                                    self.stop_transport()
                                 }
+                                let rec_active = self.rec_armed || self.audio.is_recording_audio();
+                                let rec_btn = if rec_active {
+                                    accent("Rec", C::from_rgb(240, 88, 88))
+                                } else {
+                                    Button::new("Rec")
+                                };
+                                if ui
+                                    .add(rec_btn)
+                                    .on_hover_text("Arm recording (notes or audio input)")
+                                    .clicked()
+                                {
+                                    if self.audio.is_recording_audio() {
+                                        self.finish_audio_recording();
+                                    }
+                                    self.rec_armed = !self.rec_armed;
+                                }
+                                ComboBox::from_id_salt("rec_mode")
+                                    .width(62.)
+                                    .selected_text(match self.rec_mode {
+                                        crate::RecordMode::Notes => "Notes",
+                                        crate::RecordMode::Audio => "Audio",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.rec_mode,
+                                            crate::RecordMode::Notes,
+                                            "Notes",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.rec_mode,
+                                            crate::RecordMode::Audio,
+                                            "Audio",
+                                        );
+                                    });
                                 let p = if self.pattern_mode {
                                     phase * self.song.patterns[self.pattern].bars as f32
                                 } else {
@@ -552,7 +736,7 @@ impl Studio {
                                 ui.separator();
                                 ui.label("BPM");
                                 number(ui, &mut self.song.bpm, 40..=240);
-                                ui.label("Swing %");
+                                ui.label("Swing");
                                 number(ui, &mut self.song.swing, 0..=75);
                                 ui.label("Bars");
                                 number(ui, &mut self.song.bars, 1..=MAX_SONG_BARS);
@@ -560,12 +744,31 @@ impl Studio {
                                     if self.view == View::Arrange {
                                         ui.toggle_value(&mut self.focus, "Focus editor");
                                     } else {
-                                        ui.colored_label(DIM, "48 kHz   /   Stereo");
+                                        ui.colored_label(DIM, "48 kHz");
+                                    }
+                                    if ui
+                                        .toggle_value(&mut self.metronome, "Click")
+                                        .on_hover_text(
+                                            "Live-only metronome click (excluded from exports)",
+                                        )
+                                        .changed()
+                                    {
+                                        self.audio.set_metronome(self.metronome);
                                     }
                                     ui.toggle_value(&mut self.typing_keys, "Keys")
                                         .on_hover_text(
                                             "Play selected channel with typing keyboard",
                                         );
+                                    let (led_r, _) =
+                                        ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
+                                    let led_color = if midi_lit {
+                                        LIME
+                                    } else if self.midi.input_connected() {
+                                        COLORS[6].gamma_multiply(0.55)
+                                    } else {
+                                        GRID
+                                    };
+                                    ui.painter().circle_filled(led_r.center(), 4., led_color);
                                 });
                             });
                         });
@@ -1401,7 +1604,7 @@ mod tests {
         let bytes = app.song.save();
         let loaded = oxyloops_song::Song::load(&bytes).unwrap();
         assert_eq!(loaded, app.song);
-        assert_eq!(loaded.version(), 7);
+        assert_eq!(loaded.version(), 8);
     }
 
     #[test]
@@ -1642,10 +1845,86 @@ mod tests {
         let bytes = app.song.save();
         let loaded = oxyloops_song::Song::load(&bytes).unwrap();
         assert_eq!(loaded, app.song);
-        assert_eq!(loaded.version(), 7);
+        assert_eq!(loaded.version(), 8);
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("selected_auto_clip"));
         assert!(!text.contains("auto_drag"));
         assert!(!text.contains("eq_band"));
+    }
+
+    #[test]
+    fn rfc0009_audio_clip_midi_settings_and_recovery_ui_workflow() {
+        let mut app = Studio::new(oxyloops_song::Song::default(), None);
+        app.browser_open = false;
+        let rate = oxyloops_engine::RATE as u32;
+        let pcm: Vec<i16> = (0..rate as usize)
+            .map(|i| (((i as f32 * 0.02).sin()) * 16000.) as i16)
+            .collect();
+        let asset =
+            oxyloops_song::AudioAsset::from_pcm_i16(0, "Vocal Take".into(), rate, 1, pcm).unwrap();
+        let trk_id = app.song.mixer_tracks[0].id;
+        let ac_id = app
+            .song
+            .add_audio_asset_and_clip(asset, 2, trk_id, 0)
+            .unwrap();
+        app.selected_audio_clip = Some(ac_id);
+
+        // Render playlist with AudioClip waveform and toolbar controls.
+        let ctx = Context::default();
+        run_ui(&ctx, &mut app, Vec::new());
+
+        // Delete removes AudioClip and garbage-collects its AudioAsset.
+        run_ui(
+            &ctx,
+            &mut app,
+            vec![Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.song.audio_clips.is_empty());
+        assert!(app.song.audio_assets.is_empty());
+        assert_eq!(app.selected_audio_clip, None);
+
+        // Audio & MIDI settings modal renders without panicking.
+        app.audio_modal = true;
+        app.midi_learn_target = Some(oxyloops_song::AutomationTarget::MasterLevel);
+        run_ui(&ctx, &mut app, Vec::new());
+        app.audio_modal = false;
+
+        // Recovery prompt renders cleanly.
+        app.recovery_prompt = Some(crate::recovery::RecoveryMeta {
+            saved_unix_secs: 1_700_000_000,
+            bpm: 120,
+            bars: 4,
+            channels: 8,
+        });
+        run_ui(&ctx, &mut app, Vec::new());
+        app.recovery_prompt = None;
+
+        // Live note recording writes quantized/unquantized notes into the active pattern.
+        let ch_id = app.song.channels[0].id;
+        app.rec_armed = true;
+        app.rec_mode = crate::RecordMode::Notes;
+        app.rec_notes.insert((0, 60), (12, 88));
+        app.record_note_off(0, 60, 0.25);
+        assert!(
+            app.song.patterns[0]
+                .notes(ch_id)
+                .iter()
+                .any(|n| n.tick == 12 && n.pitch == 60 && n.velocity == 88)
+        );
+        app.song.validate().unwrap();
+
+        // Project JSON excludes session-only MIDI, recording, and audio-clip UI fields.
+        let json = String::from_utf8(app.song.save()).unwrap();
+        assert!(!json.contains("midi_config"));
+        assert!(!json.contains("selected_audio_clip"));
+        assert!(!json.contains("audio_drag"));
+        assert!(!json.contains("rec_armed"));
+        assert!(!json.contains("metronome"));
     }
 }

@@ -1,4 +1,4 @@
-//! Device-independent version 7 song document and stereo renderer.
+//! Device-independent version 8 song document and stereo renderer.
 use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,11 +6,13 @@ use std::{
     f32::consts::TAU,
 };
 
+pub mod bundle;
 pub mod effects;
 use effects::Chain;
+pub mod midi;
 pub mod realtime;
 mod sample;
-pub use sample::Sample;
+pub use sample::{AudioAsset, MAX_AUDIO_SECS, Sample};
 pub mod synth;
 use synth::{Envelope, SynthPatch, SynthVoice, pan_gains};
 
@@ -23,6 +25,9 @@ pub const MAX_SENDS: usize = 8;
 pub const MAX_FADER: u8 = 125;
 pub const MAX_AUTO_CLIPS: usize = 256;
 pub const MAX_AUTO_POINTS: usize = 256;
+pub const MAX_AUDIO_ASSETS: usize = 32;
+pub const MAX_AUDIO_CLIPS: usize = 128;
+pub const MAX_MIDI_MAPPINGS: usize = 64;
 pub const MAX_PATTERNS: usize = 64;
 pub const MAX_PATTERN_BARS: usize = 16;
 pub const MAX_PLAYLIST_TRACKS: usize = 32;
@@ -563,6 +568,80 @@ pub struct Clip {
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: u32,
+    pub asset_id: u32,
+    pub track: usize,
+    pub mixer_track: u32,
+    pub start_tick: usize,
+    pub length_ticks: usize,
+    #[serde(default)]
+    pub offset_frames: usize,
+    #[serde(default = "unity")]
+    pub gain: u8,
+    #[serde(default)]
+    pub fade_in_ms: u16,
+    #[serde(default)]
+    pub fade_out_ms: u16,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct StemRender {
+    pub filename: String,
+    pub label: String,
+    pub audio: Vec<f32>,
+}
+
+pub fn sanitize_stem_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "track".into()
+    } else {
+        out.chars().take(48).collect()
+    }
+}
+
+pub(crate) fn audio_clip_frame(
+    asset: &AudioAsset,
+    clip: &AudioClip,
+    rel_frame: usize,
+    total_frames: usize,
+) -> [f32; 2] {
+    let speed = f64::from(asset.rate) / RATE as f64;
+    let pos = clip.offset_frames as f64 + rel_frame as f64 * speed;
+    if pos >= asset.frames() as f64 {
+        return [0.; 2];
+    }
+    let fade = |f: usize, ms: u16| {
+        if ms == 0 {
+            1.
+        } else {
+            (f as f32 / (f32::from(ms) * 48.)).min(1.)
+        }
+    };
+    let env = fade(rel_frame, clip.fade_in_ms)
+        * fade(total_frames.saturating_sub(rel_frame + 1), clip.fade_out_ms);
+    let g = fader_to_gain(clip.gain) * env;
+    let raw = asset.sample_at_pos(pos);
+    [raw[0] * g, raw[1] * g]
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Song {
     version: u8,
     #[serde(default)]
@@ -581,6 +660,12 @@ pub struct Song {
     pub clips: Vec<Clip>,
     #[serde(default)]
     pub auto_clips: Vec<AutomationClip>,
+    #[serde(default)]
+    pub audio_assets: Vec<AudioAsset>,
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
+    #[serde(default)]
+    pub midi_mappings: Vec<midi::MidiCcMapping>,
     pub next_id: u32,
 }
 
@@ -621,7 +706,7 @@ impl Default for Song {
             muted: false,
         }];
         Self {
-            version: 7,
+            version: 8,
             master_inserts: Chain::default(),
             master: 100,
             bpm: 120,
@@ -634,6 +719,9 @@ impl Default for Song {
             playlist_tracks,
             clips,
             auto_clips: Vec::new(),
+            audio_assets: Vec::new(),
+            audio_clips: Vec::new(),
+            midi_mappings: Vec::new(),
             next_id: 100,
         }
     }
@@ -849,7 +937,7 @@ fn migrate_v6(old: LegacySongV6) -> Song {
     }
 
     Song {
-        version: 7,
+        version: 8,
         master_inserts: old.master_inserts,
         master: old.master,
         bpm: old.bpm,
@@ -862,6 +950,9 @@ fn migrate_v6(old: LegacySongV6) -> Song {
         playlist_tracks: old.playlist_tracks,
         clips: old.clips,
         auto_clips: Vec::new(),
+        audio_assets: Vec::new(),
+        audio_clips: Vec::new(),
+        midi_mappings: Vec::new(),
         next_id,
     }
 }
@@ -1013,11 +1104,32 @@ impl Song {
                 let old: LegacySongV6 = serde_json::from_value(value).map_err(|e| e.to_string())?;
                 migrate_v6(old)
             }
-            Some(7) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+            Some(7) => {
+                let mut song: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                song.version = 8;
+                song
+            }
+            Some(8) => serde_json::from_value(value).map_err(|e| e.to_string())?,
             _ => return Err("Unsupported OxyLoops project version".into()),
         };
         song.validate()?;
         Ok(song)
+    }
+
+    pub fn load_bundle(bytes: &[u8]) -> Result<Self, String> {
+        bundle::load_bundle(bytes)
+    }
+
+    pub fn save_bundle(&self) -> Result<Vec<u8>, String> {
+        bundle::save_bundle(self)
+    }
+
+    pub fn load_any(bytes: &[u8]) -> Result<Self, String> {
+        if bundle::is_zip(bytes) {
+            bundle::load_bundle(bytes)
+        } else {
+            Self::load(bytes)
+        }
     }
 
     pub fn mixer_topological_order(&self) -> Result<Vec<usize>, String> {
@@ -1065,7 +1177,7 @@ impl Song {
 
     pub fn validate(&self) -> Result<(), String> {
         self.master_inserts.validate()?;
-        if self.version != 7
+        if self.version != 8
             || self.master > MAX_FADER
             || !(40..=240).contains(&self.bpm)
             || self.swing > 75
@@ -1275,6 +1387,76 @@ impl Song {
                 prev_tick = pt.tick;
             }
         }
+        if self.audio_assets.len() > MAX_AUDIO_ASSETS {
+            return Err("Too many audio assets".into());
+        }
+        let mut asset_ids = HashSet::with_capacity(self.audio_assets.len());
+        for asset in &self.audio_assets {
+            if !asset_ids.insert(asset.id) {
+                return Err("Duplicate audio asset ID".into());
+            }
+            asset.validate()?;
+        }
+        if self.audio_clips.len() > MAX_AUDIO_CLIPS {
+            return Err("Too many audio clips".into());
+        }
+        let max_song_ticks = MAX_SONG_BARS * TICKS_PER_BAR;
+        let mut audio_clip_ids = HashSet::with_capacity(self.audio_clips.len());
+        for ac in &self.audio_clips {
+            if !audio_clip_ids.insert(ac.id) {
+                return Err("Duplicate audio clip ID".into());
+            }
+            let Some(asset) = self.audio_assets.iter().find(|a| a.id == ac.asset_id) else {
+                return Err("Audio clip references unknown asset".into());
+            };
+            let end = ac.start_tick.checked_add(ac.length_ticks);
+            if ac.track >= self.playlist_tracks.len()
+                || !track_ids.contains(&ac.mixer_track)
+                || ac.length_ticks == 0
+                || end.is_none_or(|e| e > max_song_ticks)
+                || ac.offset_frames >= asset.frames()
+                || ac.gain > MAX_FADER
+                || ac.fade_in_ms > 5000
+                || ac.fade_out_ms > 5000
+            {
+                return Err("Invalid playlist audio clip".into());
+            }
+        }
+        if self.midi_mappings.len() > MAX_MIDI_MAPPINGS {
+            return Err("Too many MIDI CC mappings".into());
+        }
+        for map in &self.midi_mappings {
+            if map.cc > 127 || map.midi_channel.is_some_and(|ch| ch > 15) {
+                return Err("Invalid MIDI CC mapping".into());
+            }
+            match map.target {
+                AutomationTarget::ChannelLevel { channel_id }
+                | AutomationTarget::ChannelPan { channel_id }
+                | AutomationTarget::SynthCutoff { channel_id }
+                | AutomationTarget::SynthResonance { channel_id } => {
+                    if !channel_ids.contains(&channel_id) {
+                        return Err("MIDI mapping references unknown channel".into());
+                    }
+                }
+                AutomationTarget::TrackLevel { track_id }
+                | AutomationTarget::TrackPan { track_id } => {
+                    if !track_ids.contains(&track_id) {
+                        return Err("MIDI mapping references unknown mixer track".into());
+                    }
+                }
+                AutomationTarget::TrackSend { track_id, to_track } => {
+                    if !track_ids.contains(&track_id) || !track_ids.contains(&to_track) {
+                        return Err("MIDI mapping references unknown send track".into());
+                    }
+                }
+                AutomationTarget::InsertParam { track_id, slot, .. } => {
+                    if !track_ids.contains(&track_id) || usize::from(slot) >= effects::MAX_SLOTS {
+                        return Err("MIDI mapping references invalid insert slot".into());
+                    }
+                }
+                AutomationTarget::MasterLevel => {}
+            }
+        }
         Ok(())
     }
 
@@ -1291,11 +1473,245 @@ impl Song {
             .chain(self.patterns.iter().map(|p| p.id))
             .chain(self.clips.iter().map(|c| c.id))
             .chain(self.auto_clips.iter().map(|a| a.id))
+            .chain(self.audio_assets.iter().map(|a| a.id))
+            .chain(self.audio_clips.iter().map(|c| c.id))
             .max()
             .unwrap_or(0);
         let id = self.next_id.max(max_used.saturating_add(1)).max(1);
         self.next_id = id.saturating_add(1);
         id
+    }
+
+    pub fn audio_asset(&self, id: u32) -> Option<&AudioAsset> {
+        self.audio_assets.iter().find(|a| a.id == id)
+    }
+
+    pub fn audio_asset_index(&self, id: u32) -> Option<usize> {
+        self.audio_assets.iter().position(|a| a.id == id)
+    }
+
+    pub fn add_audio_asset_and_clip(
+        &mut self,
+        mut asset: AudioAsset,
+        track: usize,
+        mixer_track: u32,
+        start_tick: usize,
+    ) -> Option<u32> {
+        if self.audio_assets.len() >= MAX_AUDIO_ASSETS
+            || self.audio_clips.len() >= MAX_AUDIO_CLIPS
+            || asset.validate().is_err()
+        {
+            return None;
+        }
+        let target_track = track.min(self.playlist_tracks.len().saturating_sub(1));
+        let target_mixer = if self.mixer_track_index(mixer_track).is_some() {
+            mixer_track
+        } else {
+            self.mixer_tracks.first()?.id
+        };
+        let asset_id = self.alloc_id();
+        let clip_id = self.alloc_id();
+        asset.id = asset_id;
+        let secs = asset.duration_secs();
+        let ticks_per_sec = f32::from(self.bpm) * TICKS_PER_BAR as f32 / 240.;
+        let max_song_ticks = MAX_SONG_BARS * TICKS_PER_BAR;
+        let start = start_tick.min(max_song_ticks.saturating_sub(1));
+        let length_ticks =
+            ((secs * ticks_per_sec).ceil() as usize).clamp(1, max_song_ticks - start);
+        self.audio_assets.push(asset);
+        self.audio_clips.push(AudioClip {
+            id: clip_id,
+            asset_id,
+            track: target_track,
+            mixer_track: target_mixer,
+            start_tick: start,
+            length_ticks,
+            offset_frames: 0,
+            gain: 100,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            muted: false,
+        });
+        let end_bar = (start + length_ticks).div_ceil(TICKS_PER_BAR);
+        self.bars = self.bars.max(end_bar.min(MAX_SONG_BARS));
+        Some(clip_id)
+    }
+
+    pub fn remove_audio_clip(&mut self, clip_id: u32) {
+        let Some(pos) = self.audio_clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        let asset_id = self.audio_clips.remove(pos).asset_id;
+        if !self.audio_clips.iter().any(|c| c.asset_id == asset_id) {
+            self.audio_assets.retain(|a| a.id != asset_id);
+        }
+    }
+
+    pub fn trim_audio_clip_left_from(
+        &mut self,
+        clip_id: u32,
+        orig_start_tick: usize,
+        orig_end_tick: usize,
+        orig_offset_frames: usize,
+        new_start_tick: usize,
+    ) {
+        let Some(pos) = self.audio_clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        let asset_id = self.audio_clips[pos].asset_id;
+        let Some(asset) = self.audio_assets.iter().find(|a| a.id == asset_id) else {
+            return;
+        };
+        let asset_frames = asset.frames();
+        let asset_rate = f64::from(asset.rate);
+        let bpm = f64::from(self.bpm.max(40));
+        let clamped_start = new_start_tick.min(orig_end_tick.saturating_sub(1));
+        let delta_ticks = clamped_start as isize - orig_start_tick as isize;
+        let ticks_per_sec = bpm * TICKS_PER_BAR as f64 / 240.;
+        let delta_frames = ((delta_ticks as f64 / ticks_per_sec) * asset_rate).round() as isize;
+        let new_offset = (orig_offset_frames as isize + delta_frames)
+            .clamp(0, asset_frames.saturating_sub(1) as isize) as usize;
+        let clip = &mut self.audio_clips[pos];
+        clip.start_tick = clamped_start;
+        clip.length_ticks = orig_end_tick.saturating_sub(clamped_start).max(1);
+        clip.offset_frames = new_offset;
+    }
+
+    /// Apply a normalized `0.0..=1.0` MIDI CC or automation value directly to a `Song` parameter.
+    pub fn apply_normalized_target(&mut self, target: AutomationTarget, norm: f32) -> bool {
+        let n = norm.clamp(0., 1.);
+        match target {
+            AutomationTarget::ChannelLevel { channel_id } => {
+                if let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+                    ch.level = (n * f32::from(MAX_FADER)).round() as u8;
+                    return true;
+                }
+            }
+            AutomationTarget::ChannelPan { channel_id } => {
+                if let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+                    ch.pan = (n * 200. - 100.).round().clamp(-100., 100.) as i8;
+                    return true;
+                }
+            }
+            AutomationTarget::SynthCutoff { channel_id } => {
+                if let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+                    ch.synth.filter.cutoff = auto_cutoff_hz(n).round().clamp(60., 18_000.) as u16;
+                    return true;
+                }
+            }
+            AutomationTarget::SynthResonance { channel_id } => {
+                if let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+                    ch.synth.filter.resonance = auto_res_value(n).round().clamp(0., 90.) as u8;
+                    return true;
+                }
+            }
+            AutomationTarget::TrackLevel { track_id } => {
+                if let Some(trk) = self.mixer_tracks.iter_mut().find(|t| t.id == track_id) {
+                    trk.level = (n * f32::from(MAX_FADER)).round() as u8;
+                    return true;
+                }
+            }
+            AutomationTarget::TrackPan { track_id } => {
+                if let Some(trk) = self.mixer_tracks.iter_mut().find(|t| t.id == track_id) {
+                    trk.pan = (n * 200. - 100.).round().clamp(-100., 100.) as i8;
+                    return true;
+                }
+            }
+            AutomationTarget::TrackSend { track_id, to_track } => {
+                if let Some(trk) = self.mixer_tracks.iter_mut().find(|t| t.id == track_id)
+                    && let Some(send) = trk.sends.iter_mut().find(|s| s.to_track == to_track)
+                {
+                    send.amount = (n * 100.).round().clamp(0., 100.) as u8;
+                    return true;
+                }
+            }
+            AutomationTarget::InsertParam {
+                track_id,
+                slot,
+                param,
+            } => {
+                if let Some(trk) = self.mixer_tracks.iter_mut().find(|t| t.id == track_id)
+                    && let Some(ins) = trk.inserts.slots.get_mut(usize::from(slot))
+                {
+                    match &mut ins.effect {
+                        effects::Effect::ParametricEq { bands } => {
+                            if param == 0 {
+                                bands[2].gain_db = (n * 36. - 18.).round().clamp(-18., 18.) as i8;
+                                return true;
+                            }
+                        }
+                        effects::Effect::Saturator { drive, mix, .. } => match param {
+                            0 => {
+                                *drive = (n * 100.).round() as u8;
+                                return true;
+                            }
+                            1 => {
+                                *mix = (n * 100.).round() as u8;
+                                return true;
+                            }
+                            _ => {}
+                        },
+                        effects::Effect::Filter {
+                            cutoff,
+                            resonance,
+                            mix,
+                            ..
+                        } => match param {
+                            0 => {
+                                *cutoff = auto_cutoff_hz(n).round().clamp(40., 18_500.) as u16;
+                                return true;
+                            }
+                            1 => {
+                                *resonance = auto_res_value(n).round().clamp(0., 90.) as u8;
+                                return true;
+                            }
+                            2 => {
+                                *mix = (n * 100.).round() as u8;
+                                return true;
+                            }
+                            _ => {}
+                        },
+                        effects::Effect::Reverb { mix, .. }
+                        | effects::Effect::Delay { mix, .. } => {
+                            if param == 0 {
+                                *mix = (n * 100.).round() as u8;
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            AutomationTarget::MasterLevel => {
+                self.master = (n * f32::from(MAX_FADER)).round() as u8;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Import the first non-empty SMF track into `(pattern_idx, channel_idx)`, expanding pattern bars as needed.
+    pub fn import_smf_into_pattern(
+        &mut self,
+        smf: &midi::SmfImport,
+        pattern_idx: usize,
+        channel_idx: usize,
+    ) -> usize {
+        let Some(track) = smf.tracks.first() else {
+            return 0;
+        };
+        let Some(ch_id) = self.channels.get(channel_idx).map(|c| c.id) else {
+            return 0;
+        };
+        let Some(pat) = self.patterns.get_mut(pattern_idx) else {
+            return 0;
+        };
+        pat.bars = pat.bars.max(smf.bars.clamp(1, MAX_PATTERN_BARS));
+        let max_ticks = pat.ticks() as u32;
+        let cleaned = midi::sanitize_track_notes(track.notes.clone(), max_ticks);
+        let count = cleaned.len();
+        pat.tracks.insert(ch_id, cleaned);
+        count
     }
 
     pub fn channel_index(&self, id: u32) -> Option<usize> {
@@ -1350,7 +1766,14 @@ impl Song {
         for trk in &mut self.mixer_tracks {
             trk.sends.retain(|s| s.to_track != removed_id);
         }
+        for ac in &mut self.audio_clips {
+            if ac.mixer_track == removed_id {
+                ac.mixer_track = fallback_id;
+            }
+        }
         self.auto_clips.retain(|c| !c.target.uses_track(removed_id));
+        self.midi_mappings
+            .retain(|m| !m.target.uses_track(removed_id));
         true
     }
 
@@ -1595,6 +2018,7 @@ impl Song {
             pat.tracks.remove(&id);
         }
         self.auto_clips.retain(|c| !c.target.uses_channel(id));
+        self.midi_mappings.retain(|m| !m.target.uses_channel(id));
         true
     }
 
@@ -1735,6 +2159,14 @@ impl Song {
                 auto.track -= 1;
             }
         }
+        self.audio_clips.retain(|c| c.track != track);
+        for ac in &mut self.audio_clips {
+            if ac.track > track {
+                ac.track -= 1;
+            }
+        }
+        self.audio_assets
+            .retain(|a| self.audio_clips.iter().any(|c| c.asset_id == a.id));
         true
     }
 
@@ -2291,6 +2723,26 @@ impl Song {
 
     /// Meter windows use the same sample positions as the rendered transport.
     pub fn mix(&self, pattern_idx: Option<usize>) -> Mix {
+        self.mix_inner(pattern_idx, false).0
+    }
+
+    /// Render post-insert, post-fader mixer track stems (and optionally the soft-limited master).
+    pub fn render_stems(&self, include_master: bool) -> Vec<StemRender> {
+        let (mix, mut stems) = self.mix_inner(None, true);
+        if include_master {
+            stems.insert(
+                0,
+                StemRender {
+                    filename: "00-master.wav".into(),
+                    label: "Master".into(),
+                    audio: mix.samples,
+                },
+            );
+        }
+        stems
+    }
+
+    fn mix_inner(&self, pattern_idx: Option<usize>, capture_stems: bool) -> (Mix, Vec<StemRender>) {
         let count_bars = if let Some(idx) = pattern_idx {
             self.patterns.get(idx).map_or(1, |p| p.bars)
         } else {
@@ -2441,6 +2893,21 @@ impl Song {
                 ch_by_track[t_idx].push(ch_idx);
             }
         }
+        let mut ac_by_track: Vec<Vec<usize>> = vec![Vec::new(); trk_count];
+        if pattern_idx.is_none() {
+            for (ac_idx, ac) in self.audio_clips.iter().enumerate() {
+                if !ac.muted
+                    && ac.gain > 0
+                    && ac.track < self.playlist_tracks.len()
+                    && !self.playlist_tracks[ac.track].mute
+                    && ac.start_tick < song_ticks
+                    && let Some(&t_idx) = trk_id_to_idx.get(&ac.mixer_track)
+                {
+                    ac_by_track[t_idx].push(ac_idx);
+                }
+            }
+        }
+        let mut stems_out: Vec<StemRender> = Vec::new();
 
         let mut track_bufs: Vec<Option<Vec<[f32; 2]>>> = (0..trk_count).map(|_| None).collect();
         let mut sc_bufs: Vec<Option<Vec<[f32; 2]>>> = (0..trk_count).map(|_| None).collect();
@@ -2702,6 +3169,24 @@ impl Song {
             for &ch_idx in &ch_by_track[trk_idx] {
                 render_channel_into(ch_idx, &mut buf, &mut scratch);
             }
+            for &ac_idx in &ac_by_track[trk_idx] {
+                let ac = &self.audio_clips[ac_idx];
+                let Some(asset) = self.audio_asset(ac.asset_id) else {
+                    continue;
+                };
+                let clip_start = tick_frame(bar, 0, ac.start_tick);
+                let clip_end = tick_frame(bar, 0, ac.start_tick + ac.length_ticks).min(len);
+                if clip_end <= clip_start {
+                    continue;
+                }
+                let total_frames = clip_end - clip_start;
+                let target = buf.get_or_insert_with(|| vec![[0.; 2]; len]);
+                for (rel, dst) in target[clip_start..clip_end].iter_mut().enumerate() {
+                    let s = audio_clip_frame(asset, ac, rel, total_frames);
+                    dst[0] += s[0];
+                    dst[1] += s[1];
+                }
+            }
 
             let Some(mut data) = buf else {
                 sc_bufs[trk_idx] = None;
@@ -2883,6 +3368,22 @@ impl Song {
                     }
                     meters[w][trk_idx] = peak;
                 }
+                if capture_stems {
+                    let mut audio = Vec::with_capacity(data.len() * 2);
+                    for s in &data {
+                        audio.push(s[0]);
+                        audio.push(s[1]);
+                    }
+                    stems_out.push(StemRender {
+                        filename: format!(
+                            "{:02}-{}.wav",
+                            trk_idx + 1,
+                            sanitize_stem_name(&trk.name)
+                        ),
+                        label: format!("{}: {}", trk_idx + 1, trk.name),
+                        audio,
+                    });
+                }
                 if trk.to_master {
                     for (dst, s) in mix.chunks_exact_mut(2).zip(&data) {
                         dst[0] += s[0];
@@ -2920,10 +3421,13 @@ impl Song {
             }
             cursor = end;
         }
-        Mix {
-            samples: mix,
-            meters,
-        }
+        (
+            Mix {
+                samples: mix,
+                meters,
+            },
+            stems_out,
+        )
     }
 }
 

@@ -291,6 +291,21 @@ impl Studio {
             if has_sel {
                 ui.colored_label(DIM, format!("{} sel", self.selected_notes.len()));
             }
+            ui.menu_button("MIDI", |ui| {
+                if ui.button("Import .mid…").clicked() {
+                    ui.close_menu();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("MIDI file", &["mid", "midi"])
+                        .pick_file()
+                    {
+                        self.import_midi(path);
+                    }
+                }
+                if ui.button("Export pattern .mid…").clicked() {
+                    ui.close_menu();
+                    self.export_midi(Some(pat_idx));
+                }
+            });
         });
 
         ui.add_space(4.);

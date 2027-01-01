@@ -58,12 +58,14 @@ Use synthetic WAV files and inspect the output for private path information.
 For the audio settings modal, use `--audio --screenshot target/audio.png`.
 For a mixer or synth comparison, run the dry benchmark above, then repeat with
 `cargo run --release -p oxyloops-song --example render_timing -- --effects`,
-`cargo run --release -p oxyloops-song --example render_timing -- --synth` and
-`cargo run --release -p oxyloops-song --example render_timing -- --mixer`.
+`cargo run --release -p oxyloops-song --example render_timing -- --synth`,
+`cargo run --release -p oxyloops-song --example render_timing -- --mixer` and
+`cargo run --release -p oxyloops-song --example render_timing -- --audio-clips`.
 `--effects` enables the four classic processors on the master, `--synth` swaps
-the melodic starter slots to the 3-Osc Synth, and `--mixer` exercises a Drum
+the melodic starter slots to the 3-Osc Synth, `--mixer` exercises a Drum
 Bus, Reverb send, soloed sidechain compression, 7-band Parametric EQ,
-Saturator, Filter and automation clips; all modes also measure 1,000 live
+Saturator, Filter and automation clips, and `--audio-clips` adds two stereo
+long audio clips routed through mixer tracks; all modes also measure 1,000 live
 256-frame blocks (~5.33 s of audio) against the 5,333 µs block budget. Report
 the measured project length and distinguish render time and callback DSP load
 from device latency.

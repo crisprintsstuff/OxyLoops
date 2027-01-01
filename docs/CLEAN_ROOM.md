@@ -158,3 +158,35 @@ track, send, insert slot, and master parameters.
   rejection, soloed sidechain ducking, steady-state EQ/Saturator/Filter DSP
   versus analytical response, universal automation curves, `< 1e-4` live-to-
   offline parity, and desktop UI workflows.
+
+## MIDI, audio recording, project bundles and cross-platform CI
+
+RFC 0009 upgrades projects to version 8 JSON with `audio_assets` (up to 180 s
+shared `Arc` PCM), straight-grid Playlist `audio_clips`, and `midi_mappings`.
+
+- Standard MIDI 1.0 message parsing/encoding and Format 0/1 SMF file I/O
+  (`crates/song/src/midi.rs`) were implemented independently from the public
+  *MIDI 1.0 Detailed Specification* and *Standard MIDI Files 1.0* format.
+- Real-time cross-platform MIDI device access uses the public
+  [`midir` 0.11.2 API](https://docs.rs/midir/0.11.2/midir/) (MIT; uses
+  existing `alsa` Apache-2.0/MIT on Linux, `windows`/`parking_lot` on Windows,
+  and `coremidi` 0.9.2 MIT on macOS).
+- Self-contained `.oxyloops.zip` bundles and stem archives
+  (`crates/song/src/bundle.rs`) implement a minimal reader/writer informed by
+  the public PKWARE *ZIP File Format Specification (APPNOTE.TXT)* (STORE `0`
+  and DEFLATE `8` only), using `flate2` 1.2.0 (MIT OR Apache-2.0) and
+  `crc32fast` 1.5.6 (MIT OR Apache-2.0), with strict path validation, CRC-32
+  checks, and bounded inflation.
+- Newly locked transitive platform crates (`coremidi`, `coremidi-sys`,
+  `dlopen2`, `android-build`, `java-locator`, `jni-min-helper`,
+  `process_path`, `windows`, `windows-core`) were verified permissive (MIT,
+  MIT/Apache-2.0, or MIT OR Apache-2.0).
+- Wait-free audio recording (`InputRing`) and crash-recovery autosave
+  (`RecoveryStore`) use only Rust `std` atomics/threads and existing `cpal`
+  and `tempfile` crates. All UI controls and waveform clip rendering use egui
+  primitives and synthetic test inputs.
+- Tests cover v7→v8 migration, `AudioClip` trim/GC and live-to-offline parity,
+  MIDI/SMF round trips and CC mapping, bundle round trips, zip-slip/CRC
+  rejection, stem rendering/ZIP export, live-only metronome click, `InputRing`
+  wrap/overflow/finalization, `RecoveryStore`, and desktop UI workflows.
+
