@@ -388,3 +388,283 @@ mod inserts {
         assert_eq!(migrated.version, 4);
     }
 }
+
+mod live {
+    use super::*;
+    use crate::{
+        effects::{Effect, Insert},
+        realtime::{BLOCK, Command, LiveEngine, UpdatePreparer},
+    };
+
+    fn render_frames(engine: &mut LiveEngine, total_frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(total_frames * 2);
+        let mut buf = [[0f32; 2]; BLOCK];
+        let mut left = total_frames;
+        while left > 0 {
+            let n = left.min(BLOCK);
+            engine.render_block(&mut buf[..n]);
+            for frame in &buf[..n] {
+                out.extend_from_slice(frame);
+            }
+            left -= n;
+        }
+        out
+    }
+
+    #[test]
+    fn command_encoding_round_trip() {
+        let commands = [
+            Command::SetPlaying(true),
+            Command::SetPlaying(false),
+            Command::Stop,
+            Command::SeekPhase(0.375),
+            Command::SetMode {
+                pattern_mode: true,
+                bank: 3,
+            },
+            Command::LiveNoteOn {
+                lane: 7,
+                pitch: 23,
+                velocity: 95,
+                dry: false,
+            },
+            Command::LiveNoteOn {
+                lane: 0,
+                pitch: 0,
+                velocity: 100,
+                dry: true,
+            },
+            Command::LiveNoteOff { lane: 7, pitch: 23 },
+            Command::ReleaseAllLive,
+            Command::StartDryPreview,
+            Command::StopDryPreview,
+            Command::AuditionNote {
+                lane: 6,
+                pitch: 12,
+                velocity: 85,
+            },
+        ];
+        for cmd in commands {
+            assert_eq!(Command::decode(cmd.encode()), Some(cmd));
+        }
+        assert_eq!(Command::decode(0), None);
+        assert_eq!(Command::decode(99), None);
+        assert_eq!(Command::decode(5 | (8 << 8)), None);
+        assert_eq!(Command::decode(10 | (8 << 8)), None);
+        assert_eq!(
+            Command::decode(3 | (u64::from(f32::NAN.to_bits()) << 32)),
+            None
+        );
+    }
+
+    #[test]
+    fn dry_block_parity_with_offline_render() {
+        let mut song = Song {
+            bars: 2,
+            bpm: 120,
+            swing: 25,
+            ..Default::default()
+        };
+        song.lanes[0].patterns[0] = vec![note(0), note(15)];
+        song.lanes[0].clips = [None; BARS];
+        song.lanes[0].clips[0] = Some(0);
+        song.lanes[0].clips[1] = Some(0);
+        song.lanes[0].pan = -40;
+        song.lanes[0].volume.set(0, 30);
+        song.lanes[0].volume.set(1, 100);
+        song.lanes[0].volume.set(2, 50);
+
+        let wav = oxyloops_engine::stereo_wav(&[0.35, -0.25, 0.2, -0.4, 0.1, 0.3]);
+        song.lanes[1].sample = Some(Sample::from_wav("hit.wav".into(), &wav).unwrap());
+        song.lanes[1].patterns[0] = vec![note(4), note(12)];
+        song.lanes[1].clips[1] = Some(0);
+
+        song.lanes[6].patterns[0] = vec![Note {
+            step: 0,
+            pitch: 7,
+            length: 4,
+            velocity: 80,
+        }];
+        song.lanes[7].patterns[0] = vec![
+            Note {
+                step: 2,
+                pitch: 0,
+                length: 3,
+                velocity: 75,
+            },
+            Note {
+                step: 2,
+                pitch: 4,
+                length: 3,
+                velocity: 75,
+            },
+        ];
+        song.lanes[7].pan = 55;
+        song.master = 90;
+
+        let offline = song.render(None);
+        let loop_frames = frames(song.bpm) * song.bars;
+        let mut engine = LiveEngine::new(song);
+        engine.apply_command(Command::SetPlaying(true));
+        // Warm up one loop so wrapped drum tails carry into the second pass.
+        let _ = render_frames(&mut engine, loop_frames);
+        let live = render_frames(&mut engine, loop_frames);
+        assert_eq!(live.len(), offline.len());
+        let max_diff = live
+            .iter()
+            .zip(&offline)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(max_diff < 1e-4, "max diff was {max_diff}");
+    }
+
+    #[test]
+    fn loop_boundary_and_pattern_mode_switching() {
+        let mut song = Song {
+            bars: 2,
+            ..Default::default()
+        };
+        song.lanes[0].patterns[0].push(note(15));
+        song.lanes[0].patterns[1].push(note(0));
+        song.lanes[0].clips[1] = None;
+        let mut engine = LiveEngine::new(song);
+        engine.apply_command(Command::SetPlaying(true));
+        let bar = frames(120);
+        // Song mode wraps tail from bar 0 step 15 into bar 1.
+        let first = render_frames(&mut engine, bar);
+        let second = render_frames(&mut engine, bar);
+        assert!(first.iter().any(|s| s.abs() > 0.01));
+        assert!(second[..512].iter().any(|s| s.abs() > 0.01));
+
+        // Switch to pattern mode bank 1 and verify loop length updates cleanly.
+        engine.apply_command(Command::SetMode {
+            pattern_mode: true,
+            bank: 1,
+        });
+        assert_eq!(engine.loop_len(), bar);
+        let report = engine.render_block(&mut [[0.; 2]; BLOCK]);
+        assert_eq!(report.loop_len, bar);
+        assert!(report.playing);
+    }
+
+    #[test]
+    fn live_edit_preserves_reverb_tail_and_updates_insert_order_bypass() {
+        let mut song = Song::default();
+        song.master_inserts.slots = vec![Insert {
+            bypass: false,
+            effect: Effect::Reverb {
+                decay: 1200,
+                damping: 35,
+                mix: 80,
+            },
+        }];
+        let mut preparer = UpdatePreparer::new(&song);
+        let mut engine = LiveEngine::new(song.clone());
+        engine.apply_command(Command::LiveNoteOn {
+            lane: 0,
+            pitch: 0,
+            velocity: 100,
+            dry: false,
+        });
+        // Advance so reverb tank is charged.
+        let _ = render_frames(&mut engine, RATE / 4);
+
+        // Tweak reverb parameter without changing slot kind; tail must remain active.
+        let mut tweaked = song.clone();
+        tweaked.master_inserts.slots[0].effect = Effect::Reverb {
+            decay: 1800,
+            damping: 20,
+            mix: 100,
+        };
+        let mut update = preparer.prepare(tweaked.clone());
+        assert!(update.new_reverbs.is_empty());
+        engine.apply_update(&mut update);
+        preparer.confirm(update.applied_kinds);
+        let tail = render_frames(&mut engine, RATE / 8);
+        assert!(tail.iter().any(|s| s.abs() > 0.01));
+
+        // Reorder and bypass checks across live update and v4 round-trip.
+        let mut chained = tweaked;
+        chained.master_inserts.slots.push(Insert {
+            bypass: false,
+            effect: Effect::Eq {
+                low: 9,
+                mid: -3,
+                high: 6,
+            },
+        });
+        chained.master_inserts.slots.swap(0, 1);
+        let mut update = preparer.prepare(chained.clone());
+        assert_eq!(update.new_reverbs.len(), 1);
+        engine.apply_update(&mut update);
+        preparer.confirm(update.applied_kinds);
+        assert_eq!(update.trash_reverbs.len(), 1);
+
+        let reopened = Song::load(&chained.save()).unwrap();
+        assert_eq!(reopened, chained);
+        chained.master_inserts.bypass = true;
+        let mut bypass_update = preparer.prepare(chained);
+        engine.apply_update(&mut bypass_update);
+        preparer.confirm(bypass_update.applied_kinds);
+        let quiet = render_frames(&mut engine, RATE / 2);
+        assert!(quiet.last().copied().unwrap_or(1.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn live_note_on_off_during_playback_and_dry_preview() {
+        let mut song = Song::default();
+        song.lanes[7].mute = true;
+        song.master = 0;
+        let mut engine = LiveEngine::new(song);
+        engine.apply_command(Command::SetPlaying(true));
+        engine.apply_command(Command::LiveNoteOn {
+            lane: 7,
+            pitch: 12,
+            velocity: 90,
+            dry: false,
+        });
+        let _ = render_frames(&mut engine, 512);
+        engine.apply_command(Command::LiveNoteOff { lane: 7, pitch: 12 });
+        let after = render_frames(&mut engine, 2048);
+        assert!(after.iter().all(|&s| s == 0.));
+
+        // Dry sample preview bypasses muted lanes and zero master level.
+        let wav = oxyloops_engine::wav(&vec![0.5; 2000]);
+        let mut preview = Some(Sample::from_wav("preview.wav".into(), &wav).unwrap());
+        engine.apply_command(Command::SetPlaying(false));
+        engine.set_dry_sample(&mut preview);
+        let mut buf = [[0f32; 2]; BLOCK];
+        let report = engine.render_block(&mut buf);
+        assert!(buf.iter().any(|f| f[0] > 0.2 && f[1] > 0.2));
+        assert!(report.preview_phase.is_some());
+        let _ = render_frames(&mut engine, 2500);
+        let done = engine.render_block(&mut buf);
+        assert!(done.preview_phase.is_none());
+    }
+
+    #[test]
+    fn extreme_tempos_and_sync_delay() {
+        for bpm in [40, 240] {
+            let mut song = Song {
+                bpm,
+                bars: 1,
+                ..Default::default()
+            };
+            song.lanes[0].patterns[0].push(note(0));
+            song.master_inserts.slots.push(Insert {
+                bypass: false,
+                effect: Effect::Delay {
+                    time: 1500,
+                    feedback: 60,
+                    mix: 50,
+                    sync: true,
+                    steps: 8,
+                },
+            });
+            let mut engine = LiveEngine::new(song);
+            engine.apply_command(Command::SetPlaying(true));
+            let audio = render_frames(&mut engine, 2048);
+            assert!(audio.iter().all(|s| s.is_finite()));
+        }
+    }
+}

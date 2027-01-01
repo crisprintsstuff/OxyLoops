@@ -56,3 +56,17 @@ and a circular delay line. All code and controls were designed for this
 project. No external effect implementation, recording or preset was used.
 Generated pulses and deterministic test buffers check timing, gain,
 ordering, bypass, stereo tails and round trips.
+
+## Real-time block engine and device controls
+
+RFC 0005 replaces full-song pre-rendering during live playback with a
+256-frame stateful block engine (`oxyloops_song::realtime::LiveEngine`) and
+zero-allocation wait-free communication using only the Rust standard library
+atomics, mutex-guarded three-state mailboxes and the existing CPAL 0.15.3 API.
+Drum, tone, sample and insert math are shared directly with offline export. No
+new dependencies, external audio engine implementations or third-party key-map
+assets were imported. Parity tests verify block output matches offline renders,
+and unit/interaction tests cover command encoding, mailbox reclamation,
+resampling, live edit tail continuity, typing-keyboard playing and modal
+controls.
+

@@ -1,5 +1,5 @@
 use super::*;
-use oxyloops_song::{Sample, Song};
+use oxyloops_song::Sample;
 
 impl Studio {
     pub(super) fn browser(&mut self, ui: &mut Ui) {
@@ -129,9 +129,7 @@ impl Studio {
                 self.view = View::Sampler;
                 self.status = format!("Loaded {} into {}", sample.name, NAMES[self.lane]);
             } else if play && stopped && !stop {
-                let mut preview = Song::default();
-                preview.lanes[0].sample = Some(sample.clone());
-                self.audio.audition(&preview, 0, 0);
+                self.audio.audition_sample(sample.clone());
                 ui.ctx().request_repaint();
             }
         }

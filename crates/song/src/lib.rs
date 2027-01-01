@@ -5,6 +5,7 @@ use std::{array, f32::consts::TAU};
 
 pub mod effects;
 use effects::Chain;
+pub mod realtime;
 mod sample;
 pub use sample::Sample;
 pub const LANES: usize = 8;
@@ -441,23 +442,31 @@ pub struct Mix {
     pub meters: Vec<Levels>,
 }
 
-fn tone(index: usize, pitch: u8, lane: &Lane, length: usize) -> Vec<f32> {
+pub(crate) fn tone_params(index: usize, pitch: u8, lane: &Lane) -> (f32, f32) {
     let key = if index == VOICES { 36 } else { 60 };
     let semitones = key + i32::from(pitch) + i32::from(lane.tune) - 69;
     let omega = TAU * 440. * 2f32.powf(semitones as f32 / 12.) / RATE as f32;
     let decay = 0.15 + f32::from(lane.decay) * 0.025;
+    (omega, decay)
+}
+
+#[inline]
+pub(crate) fn tone_sample(is_bass: bool, i: usize, length: usize, omega: f32, decay: f32) -> f32 {
+    let x = omega * i as f32;
+    let t = i as f32 / RATE as f32;
+    let env = (t * 180.).min(1.) * ((length - i) as f32 / 600.).min(1.) * (-t / decay).exp();
+    env * if is_bass {
+        0.55 * x.sin() + 0.17 * (x * 2.).sin()
+    } else {
+        0.36 * x.sin() + 0.12 * (x * 2.002).sin() + 0.06 * (x * 3.).sin()
+    }
+}
+
+fn tone(index: usize, pitch: u8, lane: &Lane, length: usize) -> Vec<f32> {
+    let (omega, decay) = tone_params(index, pitch, lane);
+    let is_bass = index == VOICES;
     (0..length)
-        .map(|i| {
-            let x = omega * i as f32;
-            let t = i as f32 / RATE as f32;
-            let env =
-                (t * 180.).min(1.) * ((length - i) as f32 / 600.).min(1.) * (-t / decay).exp();
-            env * if index == VOICES {
-                0.55 * x.sin() + 0.17 * (x * 2.).sin()
-            } else {
-                0.36 * x.sin() + 0.12 * (x * 2.002).sin() + 0.06 * (x * 3.).sin()
-            }
-        })
+        .map(|i| tone_sample(is_bass, i, length, omega, decay))
         .collect()
 }
 

@@ -3,6 +3,8 @@ mod browser;
 mod mixer;
 mod rack;
 mod sampler;
+mod settings;
+use crate::audio::Audio;
 use eframe::egui::{Color32 as C, *};
 use oxyloops_song::{BARS, NAMES};
 use std::time::Duration;
@@ -83,11 +85,109 @@ fn number(
     ui.add(DragValue::new(value).range(range));
 }
 
+fn typing_key_target(key: Key, lane: usize) -> Option<(usize, u8)> {
+    if lane < 6 {
+        let drum = match key {
+            Key::Z => 0,
+            Key::X => 1,
+            Key::C => 2,
+            Key::V => 3,
+            Key::B => 4,
+            Key::N => 5,
+            _ => return None,
+        };
+        return Some((drum, 0));
+    }
+    let pitch = match key {
+        Key::Z => 0,
+        Key::S => 1,
+        Key::X => 2,
+        Key::D => 3,
+        Key::C => 4,
+        Key::V => 5,
+        Key::G => 6,
+        Key::B => 7,
+        Key::H => 8,
+        Key::N => 9,
+        Key::J => 10,
+        Key::M => 11,
+        Key::Q => 12,
+        Key::Num2 => 13,
+        Key::W => 14,
+        Key::Num3 => 15,
+        Key::E => 16,
+        Key::R => 17,
+        Key::Num5 => 18,
+        Key::T => 19,
+        Key::Num6 => 20,
+        Key::Y => 21,
+        Key::Num7 => 22,
+        Key::U => 23,
+        _ => return None,
+    };
+    Some((lane, pitch))
+}
+
 impl Studio {
+    fn handle_typing_keys(&mut self, ctx: &Context) {
+        let allow = self.typing_keys
+            && !ctx.wants_keyboard_input()
+            && !self.close_prompt
+            && !self.audio_modal
+            && self.job.is_none();
+        let lost_focus = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(false)))
+        });
+        let lane_kind_changed = self
+            .held_keys
+            .values()
+            .any(|&(l, _)| (l < 6) != (self.lane < 6));
+        if !allow || lost_focus || lane_kind_changed {
+            self.release_held_keys();
+            return;
+        }
+        let events: Vec<_> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match *e {
+                    Event::Key {
+                        key,
+                        pressed,
+                        repeat,
+                        modifiers,
+                        ..
+                    } => Some((key, pressed, repeat, modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (key, pressed, repeat, modifiers) in events {
+            if !pressed {
+                if let Some((lane, pitch)) = self.held_keys.remove(&key) {
+                    self.audio.live_note_off(lane, pitch);
+                }
+                continue;
+            }
+            if repeat || modifiers.command || modifiers.ctrl || modifiers.alt {
+                continue;
+            }
+            if let Some((lane, pitch)) = typing_key_target(key, self.lane)
+                && let std::collections::hash_map::Entry::Vacant(slot) = self.held_keys.entry(key)
+            {
+                slot.insert((lane, pitch));
+                self.audio.live_note_on(lane, pitch, self.velocity);
+            }
+        }
+    }
+
     pub(super) fn interface(&mut self, ctx: &Context) -> Option<bool> {
         let (playing, phase) = self.audio.status();
         let mut history = None;
-        if playing {
+        let meters_decaying =
+            self.view == View::Mixer && self.meter.iter().flatten().any(|&v| v > 0.001);
+        if playing || !self.held_keys.is_empty() || meters_decaying {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.job.is_none()
@@ -102,7 +202,11 @@ impl Studio {
                 self.import_wav(path)
             }
         }
-        if !ctx.wants_keyboard_input() && !self.close_prompt && self.job.is_none() {
+        if !ctx.wants_keyboard_input()
+            && !self.close_prompt
+            && !self.audio_modal
+            && self.job.is_none()
+        {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::Space) {
                     self.audio.toggle()
@@ -114,6 +218,7 @@ impl Studio {
                 }
             });
         }
+        self.handle_typing_keys(ctx);
         TopBottomPanel::top("title")
             .exact_height(61.)
             .show(ctx, |ui| {
@@ -164,7 +269,19 @@ impl Studio {
                             self.status.clear();
                         }
                     }
-                    if self.saved != self.song && ui.available_width() > 355. {
+                    let audio_btn = if self.audio_modal {
+                        accent("Audio", LIME)
+                    } else {
+                        Button::new("Audio")
+                    };
+                    if ui.add(audio_btn).clicked() {
+                        self.audio_modal = !self.audio_modal;
+                        if self.audio_modal {
+                            self.audio_devices = Audio::list_devices();
+                            self.audio_notice.clear();
+                        }
+                    }
+                    if self.saved != self.song && ui.available_width() > 430. {
                         ui.colored_label(LIME, "Edited");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -191,6 +308,7 @@ impl Studio {
                 });
             });
         TopBottomPanel::bottom("status").exact_height(32.).show(ctx,|ui|{
+            let stats = self.audio.stats();
             ui.horizontal_centered(|ui|{
                 ui.add_space(8.);
                 if !self.audio.connected(){ui.colored_label(COLORS[4],"No audio device");}
@@ -203,6 +321,31 @@ impl Studio {
                     View::Library=>"Preview plays the dry sample. Load assigns it to the destination and keeps the lane’s notes."
                 };
                 ui.colored_label(DIM,if self.status.is_empty(){hint}else{&self.status});
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.);
+                    let text = if stats.connected {
+                        format!(
+                            "CPU {:.1}%  •  {}  •  {:.1} kHz",
+                            stats.cpu_percent,
+                            stats.buffer_label,
+                            stats.sample_rate as f32 / 1000.
+                        )
+                    } else {
+                        "Audio settings".to_string()
+                    };
+                    if ui
+                        .add(Button::new(RichText::new(text).monospace().size(12.).color(DIM)).frame(false))
+                        .on_hover_text("Open Audio settings")
+                        .clicked()
+                    {
+                        self.audio_modal = true;
+                        self.audio_devices = Audio::list_devices();
+                        self.audio_notice.clear();
+                    }
+                    if stats.connected && stats.xruns > 0 {
+                        ui.colored_label(COLORS[1], format!("Xruns: {}", stats.xruns));
+                    }
+                });
             });
         });
         CentralPanel::default()
@@ -257,6 +400,10 @@ impl Studio {
                                     } else {
                                         ui.colored_label(DIM, "48 kHz   /   Stereo");
                                     }
+                                    ui.toggle_value(&mut self.typing_keys, "Keys")
+                                        .on_hover_text(
+                                            "Play selected instrument with typing keyboard",
+                                        );
                                 });
                             })
                             .inner
@@ -281,6 +428,7 @@ impl Studio {
                         panel(ui, |ui| self.editor(ui, phase));
                     });
             });
+        self.audio_settings_modal(ctx);
         history
     }
     fn timeline(&mut self, ui: &mut Ui, phase: f32) {
@@ -665,26 +813,46 @@ impl Studio {
             let key = area(0., y, 80., h - 1.);
             let index = (pitch % 12) as usize;
             let sharp = [1, 3, 6, 8, 10].contains(&index);
+            let held = self
+                .held_keys
+                .values()
+                .any(|&(l, p)| l == target && p == pitch);
             if pitched {
                 let name = [
                     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
                 ][index];
                 let octave = if lane == 6 { 2 } else { 4 } + pitch / 12;
-                ui.painter()
-                    .rect_filled(key, 2., if sharp { BG } else { DIM });
+                let fill = if held {
+                    COLORS[target]
+                } else if sharp {
+                    BG
+                } else {
+                    DIM
+                };
+                ui.painter().rect_filled(key, 2., fill);
                 label(
                     ui,
                     key,
                     format!("{name}{octave}"),
-                    if sharp { DIM } else { BG },
+                    if held {
+                        BG
+                    } else if sharp {
+                        DIM
+                    } else {
+                        BG
+                    },
                     11.,
                 );
             } else {
+                if held {
+                    ui.painter()
+                        .rect_filled(key, 3., COLORS[target].gamma_multiply(0.25));
+                }
                 label(
                     ui,
                     key,
                     NAMES[target],
-                    if target == lane { color } else { DIM },
+                    if held || target == lane { color } else { DIM },
                     13.,
                 );
             }
@@ -693,7 +861,7 @@ impl Studio {
                 .clicked()
             {
                 self.lane = target;
-                self.audio.audition(&self.song, target, pitch);
+                self.audio.audition_live(target, pitch, self.velocity);
             }
             for step in 0..16 {
                 let cell = area(x(step), y, w - if pitched { 1. } else { 5. }, h - 1.);
@@ -713,7 +881,7 @@ impl Studio {
                     self.lane = target;
                     self.toggle_note(step, pitch);
                     if !active {
-                        self.audio.audition(&self.song, target, pitch);
+                        self.audio.audition_live(target, pitch, self.velocity);
                     }
                 }
             }
@@ -899,5 +1067,89 @@ mod tests {
         drag(&mut app, key, key);
         assert_eq!(app.song.lanes[7].patterns[0][0].pitch, 23);
         assert!(app.song.validate().is_ok());
+    }
+
+    #[test]
+    fn typing_keyboard_triggers_and_ignores_shortcuts() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let run_events = |app: &mut Studio, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let _ = ctx.run(input, |ctx| {
+                result = app.interface(ctx);
+            });
+            result
+        };
+        let key_event = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        let original = app.song.clone();
+        app.lane = 7;
+
+        let undo = run_events(&mut app, vec![key_event(Key::Z, true, Modifiers::NONE)]);
+        assert_eq!(undo, None);
+        assert_eq!(app.held_keys.get(&Key::Z), Some(&(7, 0)));
+        assert_eq!(app.song, original);
+
+        run_events(&mut app, vec![key_event(Key::Z, false, Modifiers::NONE)]);
+        assert!(app.held_keys.is_empty());
+
+        let undo = run_events(&mut app, vec![key_event(Key::Z, true, Modifiers::COMMAND)]);
+        assert_eq!(undo, Some(false));
+        assert!(app.held_keys.is_empty());
+
+        app.lane = 0;
+        run_events(&mut app, vec![key_event(Key::X, true, Modifiers::NONE)]);
+        assert_eq!(app.held_keys.get(&Key::X), Some(&(1, 0)));
+        assert_eq!(app.song, original);
+
+        // Switching from drum lane to pitched lane releases held drum notes.
+        app.lane = 7;
+        run_events(&mut app, vec![]);
+        assert!(app.held_keys.is_empty());
+    }
+
+    #[test]
+    fn audio_modal_opens_and_closes() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let run_events = |app: &mut Studio, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 860.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.interface(ctx);
+            });
+        };
+
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        app.audio_modal = true;
+        run_events(&mut app, vec![]);
+        assert!(app.audio_modal);
+
+        run_events(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.audio_modal);
     }
 }

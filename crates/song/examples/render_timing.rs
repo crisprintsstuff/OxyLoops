@@ -2,8 +2,12 @@
 use oxyloops_song::{
     Note, Song,
     effects::{Effect, Insert},
+    realtime::{BLOCK, Command, LiveEngine},
 };
-use std::{hint::black_box, time::Instant};
+use std::{
+    hint::black_box,
+    time::{Duration, Instant},
+};
 fn main() {
     let mut song = Song::default();
     for (index, lane) in song.lanes.iter_mut().enumerate() {
@@ -50,4 +54,28 @@ fn main() {
             start.elapsed() / 10
         );
     }
+
+    song.bars = 32;
+    let mut engine = LiveEngine::new(song);
+    engine.apply_command(Command::SetPlaying(true));
+    let mut buf = [[0f32; 2]; BLOCK];
+    let mut total = Duration::ZERO;
+    let mut worst = Duration::ZERO;
+    const BLOCKS: u32 = 1000;
+    for _ in 0..BLOCKS {
+        let t0 = Instant::now();
+        black_box(engine.render_block(&mut buf));
+        let dt = t0.elapsed();
+        total += dt;
+        worst = worst.max(dt);
+    }
+    let avg_us = total.as_secs_f64() * 1e6 / f64::from(BLOCKS);
+    let max_us = worst.as_secs_f64() * 1e6;
+    let budget_us = BLOCK as f64 * 1e6 / oxyloops_engine::RATE as f64;
+    println!(
+        "Live {BLOCK}-frame blocks ({BLOCKS} blocks = {:.2} s): avg {avg_us:.1} µs, max {max_us:.1} µs ({:.2}% avg / {:.2}% max of {budget_us:.0} µs budget)",
+        f64::from(BLOCKS) * BLOCK as f64 / oxyloops_engine::RATE as f64,
+        100. * avg_us / budget_us,
+        100. * max_us / budget_us,
+    );
 }

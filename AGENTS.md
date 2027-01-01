@@ -40,3 +40,12 @@ belong in the session library. Keep paths out of project documents and scans
 off the UI thread. Run insert DSP in the song renderer and keep the callback
 allocation-free. Exercise both dry and processed render benchmarks, including
 loop boundaries, ordering, bypass and project reloads.
+
+## Real-time block engine
+
+Read RFC 0005 before changing `crates/song/src/realtime.rs` or
+`crates/desktop/src/audio.rs`. Keep live block rendering zero-allocation and
+keep all buffer allocations and drops off the CPAL callback thread using
+wait-free queues/mailboxes. Keep device and buffer choices session-only and out
+of project documents. Measure both offline renders and 256-frame live blocks
+with `render_timing` (dry and `--effects`).

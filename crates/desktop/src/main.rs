@@ -5,6 +5,7 @@ use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
 use oxyloops_song::{Note, Sample, Song};
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -106,7 +107,13 @@ struct Studio {
     automate: bool,
     length: u8,
     velocity: u8,
+    typing_keys: bool,
+    held_keys: HashMap<egui::Key, (usize, u8)>,
     audio: Audio,
+    audio_modal: bool,
+    audio_config: audio::AudioConfig,
+    audio_devices: Vec<audio::DeviceInfo>,
+    audio_notice: String,
     status: String,
     close_prompt: bool,
     job: Option<mpsc::Receiver<Result<Finished, String>>>,
@@ -121,12 +128,20 @@ struct Studio {
 }
 impl Studio {
     fn new(song: Song, screenshot: Option<PathBuf>) -> Self {
-        let audio = Audio::new(screenshot.is_none());
-        audio.refresh(&song, None);
+        let audio = Audio::new(screenshot.is_none(), &song);
+        let audio_devices = if screenshot.is_none() {
+            Audio::list_devices()
+        } else {
+            Vec::new()
+        };
         Self {
             saved: song.clone(),
             song,
             audio,
+            audio_modal: false,
+            audio_config: audio::AudioConfig::default(),
+            audio_devices,
+            audio_notice: String::new(),
             history: History::default(),
             lane: 0,
             page: 0,
@@ -136,6 +151,8 @@ impl Studio {
             automate: false,
             length: 2,
             velocity: 85,
+            typing_keys: true,
+            held_keys: HashMap::new(),
             status: String::new(),
             close_prompt: false,
             job: None,
@@ -152,6 +169,12 @@ impl Studio {
     fn refresh(&self) {
         self.audio
             .refresh(&self.song, self.pattern_mode.then_some(self.bank))
+    }
+    fn release_held_keys(&mut self) {
+        if !self.held_keys.is_empty() {
+            self.held_keys.clear();
+            self.audio.release_live_notes();
+        }
     }
     fn background(&mut self, job: impl FnOnce() -> Result<Finished, String> + Send + 'static) {
         if self.job.is_some() {
@@ -317,7 +340,7 @@ impl eframe::App for Studio {
             self.history.record(before, held);
             self.refresh();
         } else if mode != self.pattern_mode.then_some(self.bank) {
-            self.refresh();
+            self.audio.set_mode(self.pattern_mode, self.bank);
         }
         if !held {
             self.history.gesture = false;
@@ -346,6 +369,7 @@ fn main() -> eframe::Result<()> {
     let mut screenshot = None;
     let mut view = View::Arrange;
     let mut library = None;
+    let mut audio_modal = false;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
         if arg == "--library" {
@@ -355,6 +379,8 @@ fn main() -> eframe::Result<()> {
             view = View::Mixer
         } else if arg == "--sampler" {
             view = View::Sampler
+        } else if arg == "--audio" {
+            audio_modal = true
         } else if arg == "--screenshot" {
             screenshot = Some(PathBuf::from(args.next().expect("Missing PNG filename")))
         } else {
@@ -377,6 +403,7 @@ fn main() -> eframe::Result<()> {
             ui::theme(&cc.egui_ctx);
             let mut studio = Studio::new(song, screenshot);
             studio.view = view;
+            studio.audio_modal = audio_modal;
             if let Some(folder) = library {
                 studio.library.browse(folder)
             }

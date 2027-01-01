@@ -153,10 +153,17 @@ impl Sample {
         self.fade_in = 0;
         self.fade_out = 0;
     }
-    pub fn play(&self, semitones: i32, limit: usize) -> Vec<[f32; 2]> {
+    pub fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source.0, &other.source.0)
+    }
+    pub fn resampled_len(&self, semitones: i32, limit: usize) -> (f64, usize) {
         let speed = self.rate as f64 / RATE as f64 * 2f64.powf(f64::from(semitones) / 12.);
         let width = self.end - self.start;
         let frames = limit.min((width as f64 / speed).ceil() as usize);
+        (speed, frames)
+    }
+    pub fn frame_at(&self, frame: usize, total: usize, speed: f64) -> [f32; 2] {
+        let width = self.end - self.start;
         let channels = self.channels as usize;
         let read = |pos: usize, ch: usize| {
             let index = if self.reverse {
@@ -166,22 +173,24 @@ impl Sample {
             };
             f32::from(self.source.0.pcm[index * channels + ch.min(channels - 1)]) / 32768.
         };
-        let fade = |frame: usize, ms: u16| {
+        let fade = |f: usize, ms: u16| {
             if ms == 0 {
                 1.
             } else {
-                (frame as f32 / (f32::from(ms) * 48.)).min(1.)
+                (f as f32 / (f32::from(ms) * 48.)).min(1.)
             }
         };
+        let pos = frame as f64 * speed;
+        let a = (pos as usize).min(width - 1);
+        let b = (a + 1).min(width - 1);
+        let t = pos.fract() as f32;
+        let gain = fade(frame, self.fade_in) * fade(total - frame - 1, self.fade_out);
+        std::array::from_fn(|ch| gain * (read(a, ch) * (1. - t) + read(b, ch) * t))
+    }
+    pub fn play(&self, semitones: i32, limit: usize) -> Vec<[f32; 2]> {
+        let (speed, frames) = self.resampled_len(semitones, limit);
         (0..frames)
-            .map(|i| {
-                let pos = i as f64 * speed;
-                let a = (pos as usize).min(width - 1);
-                let b = (a + 1).min(width - 1);
-                let t = pos.fract() as f32;
-                let gain = fade(i, self.fade_in) * fade(frames - i - 1, self.fade_out);
-                std::array::from_fn(|ch| gain * (read(a, ch) * (1. - t) + read(b, ch) * t))
-            })
+            .map(|i| self.frame_at(i, frames, speed))
             .collect()
     }
 }

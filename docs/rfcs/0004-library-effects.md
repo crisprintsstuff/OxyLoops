@@ -1,5 +1,5 @@
 # RFC 0004 — Local sample library and mixer inserts
-Draft for review
+Implemented (PR #4)
 
 ## Motivation
 Compare recordings without changing the project, then shape individual lanes

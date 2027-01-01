@@ -1,5 +1,5 @@
 # RFC 0003 — Sampler, waveform and mixer
-Draft for review
+Implemented (PR #3)
 
 ## Motivation
 Let a musician replace a generated voice with a local recording, cut a playable
