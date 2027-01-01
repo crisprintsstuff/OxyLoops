@@ -1,8 +1,10 @@
 //! Allocation-free block renderer sharing synthesis and insert DSP with offline export.
 use crate::{
-    Channel, Clip, Generator, Levels, MASTER_METER, MAX_CHANNELS, MAX_PATTERNS, MAX_PITCH, Note,
-    ROOT_PITCH, Song, TICKS_PER_BAR, TICKS_PER_STEP, ZERO_LEVELS,
+    AutomationTarget, Channel, Clip, Generator, Levels, MASTER_METER, MAX_CHANNELS,
+    MAX_MIXER_TRACKS, MAX_PATTERNS, MAX_PITCH, MAX_SENDS, Note, ROOT_PITCH, Song, TICKS_PER_BAR,
+    TICKS_PER_STEP, ZERO_LEVELS, auto_cutoff_hz, auto_res_value,
     effects::{Chain, ChainState, DelayState, EffectKind, MAX_SLOTS, ReverbState},
+    fader_to_gain, normalized_to_fader_gain, pan_gains_f32,
     synth::{CHOKE_FADE_FRAMES, EnvelopeState, SynthVoice, pan_gains},
     tick_frame, tone_params, tone_sample,
 };
@@ -16,15 +18,150 @@ const SMOOTH_MS: f32 = 5.0;
 const LIVE_TONE_LIMIT: usize = RATE * 60;
 const PREVIEW_GAIN: f32 = 0.55;
 
-pub type SongKinds = [[Option<EffectKind>; MAX_SLOTS]; MAX_CHANNELS + 1];
+pub type SongKinds = [[Option<EffectKind>; MAX_SLOTS]; MAX_MIXER_TRACKS + 1];
 
 pub fn song_kinds(song: &Song) -> SongKinds {
-    let mut out = [[None; MAX_SLOTS]; MAX_CHANNELS + 1];
-    for (dst, ch) in out.iter_mut().zip(&song.channels) {
-        *dst = ch.inserts.kinds();
+    let mut out = [[None; MAX_SLOTS]; MAX_MIXER_TRACKS + 1];
+    for (dst, trk) in out.iter_mut().zip(&song.mixer_tracks) {
+        *dst = trk.inserts.kinds();
     }
     out[MASTER_METER] = song.master_inserts.kinds();
     out
+}
+
+/// Precomputed flat routing and automation-activity flags built off the audio thread.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutingTable {
+    track_order: [usize; MAX_MIXER_TRACKS],
+    track_order_len: usize,
+    channel_track_idx: [usize; MAX_CHANNELS],
+    send_targets: [[Option<(usize, u8, bool)>; MAX_SENDS]; MAX_MIXER_TRACKS],
+    send_has_auto: [[bool; MAX_SENDS]; MAX_MIXER_TRACKS],
+    track_needs_sc: [bool; MAX_MIXER_TRACKS],
+    track_has_auto_level: [bool; MAX_MIXER_TRACKS],
+    track_has_auto_pan: [bool; MAX_MIXER_TRACKS],
+    track_has_auto_insert: [bool; MAX_MIXER_TRACKS],
+    track_can_sc_send: [bool; MAX_MIXER_TRACKS],
+    ch_has_auto_level: [bool; MAX_CHANNELS],
+    ch_has_auto_pan: [bool; MAX_CHANNELS],
+    ch_has_synth_auto: [bool; MAX_CHANNELS],
+    has_master_auto: bool,
+}
+
+impl RoutingTable {
+    pub fn build(song: &Song) -> Self {
+        let trk_count = song.mixer_tracks.len().min(MAX_MIXER_TRACKS);
+        let ch_count = song.channels.len().min(MAX_CHANNELS);
+        let mut track_order = [0usize; MAX_MIXER_TRACKS];
+        let order = song
+            .mixer_topological_order()
+            .unwrap_or_else(|_| (0..trk_count).collect());
+        let track_order_len = order.len().min(MAX_MIXER_TRACKS);
+        for (dst, &src) in track_order.iter_mut().zip(&order) {
+            *dst = src;
+        }
+
+        let mut channel_track_idx = [0usize; MAX_CHANNELS];
+        let mut ch_has_auto_level = [false; MAX_CHANNELS];
+        let mut ch_has_auto_pan = [false; MAX_CHANNELS];
+        let mut ch_has_synth_auto = [false; MAX_CHANNELS];
+        for (i, ch) in song.channels.iter().enumerate().take(ch_count) {
+            channel_track_idx[i] = song.mixer_track_index(ch.mixer_track).unwrap_or(0);
+            for clip in &song.auto_clips {
+                if clip.muted {
+                    continue;
+                }
+                match clip.target {
+                    AutomationTarget::ChannelLevel { channel_id } if channel_id == ch.id => {
+                        ch_has_auto_level[i] = true;
+                    }
+                    AutomationTarget::ChannelPan { channel_id } if channel_id == ch.id => {
+                        ch_has_auto_pan[i] = true;
+                    }
+                    AutomationTarget::SynthCutoff { channel_id }
+                    | AutomationTarget::SynthResonance { channel_id }
+                        if channel_id == ch.id && ch.generator == Generator::Synth =>
+                    {
+                        ch_has_synth_auto[i] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut track_needs_sc = [false; MAX_MIXER_TRACKS];
+        let mut track_has_auto_level = [false; MAX_MIXER_TRACKS];
+        let mut track_has_auto_pan = [false; MAX_MIXER_TRACKS];
+        let mut track_has_auto_insert = [false; MAX_MIXER_TRACKS];
+        for (i, trk) in song.mixer_tracks.iter().enumerate().take(trk_count) {
+            track_needs_sc[i] = trk.inserts.has_sidechain();
+            for clip in &song.auto_clips {
+                if clip.muted {
+                    continue;
+                }
+                match clip.target {
+                    AutomationTarget::TrackLevel { track_id } if track_id == trk.id => {
+                        track_has_auto_level[i] = true;
+                    }
+                    AutomationTarget::TrackPan { track_id } if track_id == trk.id => {
+                        track_has_auto_pan[i] = true;
+                    }
+                    AutomationTarget::InsertParam { track_id, .. } if track_id == trk.id => {
+                        track_has_auto_insert[i] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut send_targets = [[None; MAX_SENDS]; MAX_MIXER_TRACKS];
+        let mut send_has_auto = [[false; MAX_SENDS]; MAX_MIXER_TRACKS];
+        let mut track_can_sc_send = [false; MAX_MIXER_TRACKS];
+        for (i, trk) in song.mixer_tracks.iter().enumerate().take(trk_count) {
+            for (s_idx, send) in trk.sends.iter().enumerate().take(MAX_SENDS) {
+                if let Some(dst_idx) = song.mixer_track_index(send.to_track) {
+                    send_targets[i][s_idx] = Some((dst_idx, send.amount, send.sidechain));
+                    if send.sidechain
+                        && track_needs_sc[dst_idx]
+                        && !trk.mute
+                        && (trk.level > 0 || track_has_auto_level[i])
+                    {
+                        track_can_sc_send[i] = true;
+                    }
+                    send_has_auto[i][s_idx] = song.auto_clips.iter().any(|c| {
+                        !c.muted
+                            && c.target
+                                == AutomationTarget::TrackSend {
+                                    track_id: trk.id,
+                                    to_track: send.to_track,
+                                }
+                    });
+                }
+            }
+        }
+
+        let has_master_auto = song
+            .auto_clips
+            .iter()
+            .any(|c| !c.muted && c.target == AutomationTarget::MasterLevel);
+
+        Self {
+            track_order,
+            track_order_len,
+            channel_track_idx,
+            send_targets,
+            send_has_auto,
+            track_needs_sc,
+            track_has_auto_level,
+            track_has_auto_pan,
+            track_has_auto_insert,
+            track_can_sc_send,
+            ch_has_auto_level,
+            ch_has_auto_pan,
+            ch_has_synth_auto,
+            has_master_auto,
+        }
+    }
 }
 
 /// Packed control message sent from the UI thread over a wait-free atomic ring.
@@ -151,6 +288,7 @@ impl Command {
 /// Retired buffers are returned inside `trash_*` so the audio callback never drops memory.
 pub struct PreparedUpdate {
     pub song: Song,
+    pub routing: RoutingTable,
     pub new_delays: Vec<DelayState>,
     pub trash_delays: Vec<DelayState>,
     pub new_reverbs: Vec<ReverbState>,
@@ -190,9 +328,11 @@ impl UpdatePreparer {
                 }
             }
         }
-        let max_trash = MAX_SLOTS * (MAX_CHANNELS + 1);
+        let routing = RoutingTable::build(&song);
+        let max_trash = MAX_SLOTS * (MAX_MIXER_TRACKS + 1);
         PreparedUpdate {
             song,
+            routing,
             new_delays: (0..need_delays).map(|_| DelayState::new_live()).collect(),
             trash_delays: Vec::with_capacity(max_trash),
             new_reverbs: (0..need_reverbs).map(|_| ReverbState::new()).collect(),
@@ -614,6 +754,7 @@ pub struct BlockReport {
 /// with zero heap allocations and zero deallocations during processing.
 pub struct LiveEngine {
     song: Song,
+    routing: RoutingTable,
     pattern_mode: bool,
     pattern_idx: usize,
     playing: bool,
@@ -625,13 +766,16 @@ pub struct LiveEngine {
     last_bar: usize,
     voices: [Option<Voice>; MAX_VOICES],
     next_slot: usize,
-    lane_chains: Vec<ChainState>,
+    track_chains: Vec<ChainState>,
     empty_chain: Chain,
     master_chain: ChainState,
-    lane_gains: [[f32; 2]; MAX_CHANNELS],
+    ch_gains: [[f32; 2]; MAX_CHANNELS],
+    track_gains: [[f32; 2]; MAX_MIXER_TRACKS],
     master_gain: f32,
     smooth_k: f32,
     lane_buf: [[f32; 2]; BLOCK],
+    track_bufs: Vec<[[f32; 2]; BLOCK]>,
+    sc_bufs: Vec<[[f32; 2]; BLOCK]>,
     mix_buf: [[f32; 2]; BLOCK],
     dry_sample: Option<crate::Sample>,
     dry_voice: Option<DrySource>,
@@ -639,27 +783,41 @@ pub struct LiveEngine {
 
 impl LiveEngine {
     pub fn new(song: Song) -> Self {
+        let routing = RoutingTable::build(&song);
         let bar_frames = frames(song.bpm);
         let tick_onsets = array::from_fn(|t| tick_frame(bar_frames, song.swing, t));
-        let lane_chains = (0..MAX_CHANNELS)
+        let track_chains = (0..MAX_MIXER_TRACKS)
             .map(|i| {
-                song.channels.get(i).map_or_else(ChainState::default, |ch| {
-                    ChainState::from_chain(&ch.inserts)
-                })
+                song.mixer_tracks
+                    .get(i)
+                    .map_or_else(ChainState::default, |trk| {
+                        ChainState::from_chain(&trk.inserts)
+                    })
             })
             .collect();
         let master_chain = ChainState::from_chain(&song.master_inserts);
-        let lane_gains = array::from_fn(|i| {
+        let ch_gains = array::from_fn(|i| {
             if i < song.channels.len() {
                 target_channel_gains(&song, i)
             } else {
                 [0.; 2]
             }
         });
-        let master_gain = f32::from(song.master) * 0.01;
+        let track_gains = array::from_fn(|i| {
+            if i < song.mixer_tracks.len()
+                && (song.track_audible(i) || routing.track_can_sc_send[i])
+            {
+                let trk = &song.mixer_tracks[i];
+                pan_gains(trk.pan).map(|g| g * fader_to_gain(trk.level))
+            } else {
+                [0.; 2]
+            }
+        });
+        let master_gain = fader_to_gain(song.master);
         let smooth_k = 1. - (-1. / (SMOOTH_MS * 0.001 * RATE as f32)).exp();
         Self {
             song,
+            routing,
             pattern_mode: false,
             pattern_idx: 0,
             playing: false,
@@ -671,13 +829,16 @@ impl LiveEngine {
             last_bar: 0,
             voices: array::from_fn(|_| None),
             next_slot: 0,
-            lane_chains,
+            track_chains,
             empty_chain: Chain::default(),
             master_chain,
-            lane_gains,
+            ch_gains,
+            track_gains,
             master_gain,
             smooth_k,
             lane_buf: [[0.; 2]; BLOCK],
+            track_bufs: vec![[[0.; 2]; BLOCK]; MAX_MIXER_TRACKS],
+            sc_bufs: vec![[[0.; 2]; BLOCK]; MAX_MIXER_TRACKS],
             mix_buf: [[0.; 2]; BLOCK],
             dry_sample: None,
             dry_voice: None,
@@ -746,12 +907,12 @@ impl LiveEngine {
             || self.song.loop_range != update.song.loop_range
             || old_pat_bars != new_pat_bars;
 
-        for (i, chain_state) in self.lane_chains.iter_mut().enumerate() {
+        for (i, chain_state) in self.track_chains.iter_mut().enumerate() {
             let chain = update
                 .song
-                .channels
+                .mixer_tracks
                 .get(i)
-                .map_or(&self.empty_chain, |ch| &ch.inserts);
+                .map_or(&self.empty_chain, |trk| &trk.inserts);
             chain_state.sync(
                 chain,
                 &mut update.new_delays,
@@ -769,14 +930,28 @@ impl LiveEngine {
         );
 
         std::mem::swap(&mut self.song, &mut update.song);
+        self.routing = update.routing;
         let old_song = &update.song;
         update.applied_kinds = song_kinds(&self.song);
         self.pattern_idx = next_pat_idx;
 
-        for (i, gain) in self.lane_gains.iter_mut().enumerate() {
+        for (i, gain) in self.ch_gains.iter_mut().enumerate() {
             if let Some(ch) = self.song.channels.get(i) {
                 if old_song.channels.get(i).map(|c| c.id) != Some(ch.id) {
                     *gain = target_channel_gains(&self.song, i);
+                }
+            } else {
+                *gain = [0.; 2];
+            }
+        }
+        for (i, gain) in self.track_gains.iter_mut().enumerate() {
+            if let Some(trk) = self.song.mixer_tracks.get(i) {
+                if old_song.mixer_tracks.get(i).map(|t| t.id) != Some(trk.id) {
+                    *gain = if self.song.track_audible(i) || self.routing.track_can_sc_send[i] {
+                        pan_gains(trk.pan).map(|g| g * fader_to_gain(trk.level))
+                    } else {
+                        [0.; 2]
+                    };
                 }
             } else {
                 *gain = [0.; 2];
@@ -905,7 +1080,7 @@ impl LiveEngine {
                     }
                 }
                 self.dry_voice = None;
-                for chain in &mut self.lane_chains {
+                for chain in &mut self.track_chains {
                     chain.clear_tails();
                 }
                 self.master_chain.clear_tails();
@@ -1231,6 +1406,8 @@ impl LiveEngine {
         let loop_len = loop_len.max(1);
         let bar_frames = self.bar_frames.max(1);
         let start_abs = loop_start + self.cursor;
+        let playing_auto = self.playing && !self.pattern_mode && !self.song.auto_clips.is_empty();
+        let blk_tick = (start_abs as f32 / bar_frames as f32) * TICKS_PER_BAR as f32;
 
         if self.playing {
             for f in 0..n {
@@ -1251,69 +1428,314 @@ impl LiveEngine {
             }
         }
 
+        let trk_count = self.song.mixer_tracks.len().min(MAX_MIXER_TRACKS);
+        let ch_count = self.song.channels.len().min(MAX_CHANNELS);
         self.mix_buf[..n].fill([0.; 2]);
+        for i in 0..trk_count {
+            self.track_bufs[i][..n].fill([0.; 2]);
+            if self.routing.track_needs_sc[i] {
+                self.sc_bufs[i][..n].fill([0.; 2]);
+            }
+        }
+
         let mut meters = ZERO_LEVELS;
         let k = self.smooth_k;
-        let ch_count = self.song.channels.len().min(MAX_CHANNELS);
+        let any_ch_solo = self.song.channels.iter().any(|c| c.solo);
 
-        for (slot_idx, meter_slot) in meters.iter_mut().enumerate().take(ch_count) {
+        let mut has_voice_ch = [false; MAX_CHANNELS];
+        let mut has_live_ch = [false; MAX_CHANNELS];
+        let mut has_live_trk = [false; MAX_MIXER_TRACKS];
+        for v in self.voices.iter().flatten() {
+            let slot = v.channel_slot;
+            if slot < ch_count {
+                has_voice_ch[slot] = true;
+                if matches!(v.origin, VoiceOrigin::Live { .. }) {
+                    has_live_ch[slot] = true;
+                    let t_idx = self.routing.channel_track_idx[slot];
+                    if t_idx < trk_count {
+                        has_live_trk[t_idx] = true;
+                    }
+                }
+            }
+        }
+
+        // Step 1: render active channels into their assigned mixer track buffers.
+        for ch_slot in 0..ch_count {
+            if !has_voice_ch[ch_slot] {
+                continue;
+            }
+            let ch = &self.song.channels[ch_slot];
+            let trk_idx = self.routing.channel_track_idx[ch_slot];
+            if trk_idx >= trk_count {
+                continue;
+            }
+
+            let (cutoff_ov, res_ov) = if playing_auto && self.routing.ch_has_synth_auto[ch_slot] {
+                let c_ov = self
+                    .song
+                    .eval_auto_target(
+                        AutomationTarget::SynthCutoff { channel_id: ch.id },
+                        blk_tick,
+                    )
+                    .map(auto_cutoff_hz);
+                let r_ov = self
+                    .song
+                    .eval_auto_target(
+                        AutomationTarget::SynthResonance { channel_id: ch.id },
+                        blk_tick,
+                    )
+                    .map(auto_res_value);
+                (c_ov, r_ov)
+            } else {
+                (None, None)
+            };
+
             self.lane_buf[..n].fill([0.; 2]);
-            let mut has_live = false;
-            let source = self.song.channels[slot_idx].sample.as_ref();
+            let source = self.song.channels[ch_slot].sample.as_ref();
             for voice_slot in &mut self.voices {
                 let Some(voice) = voice_slot.as_mut() else {
                     continue;
                 };
-                if voice.channel_slot != slot_idx {
+                if voice.channel_slot != ch_slot {
                     continue;
                 }
-                if matches!(voice.origin, VoiceOrigin::Live { .. }) {
-                    has_live = true;
+                if let VoiceKind::Synth(sv) = &mut voice.kind {
+                    sv.set_filter_override(cutoff_ov, res_ov);
                 }
                 if step_voice(voice, source, &mut self.lane_buf[..n]) {
                     *voice_slot = None;
                 }
             }
 
-            let ch = &self.song.channels[slot_idx];
-            self.lane_chains[slot_idx].process_block(
-                &ch.inserts,
-                self.song.bpm,
-                &mut self.lane_buf[..n],
-            );
-
-            let audible = self.song.audible(slot_idx);
-            let target = if !audible && !self.playing && has_live {
-                pan_gains(ch.pan).map(|g| g * 0.8)
+            let ch = &self.song.channels[ch_slot];
+            let ch_audible = !ch.mute && (ch.solo || !any_ch_solo);
+            let live_override = !self.playing && has_live_ch[ch_slot] && !ch_audible;
+            let (lvl_ov, pan_ov) = if playing_auto
+                && !live_override
+                && (self.routing.ch_has_auto_level[ch_slot]
+                    || self.routing.ch_has_auto_pan[ch_slot])
+            {
+                let l = if self.routing.ch_has_auto_level[ch_slot] {
+                    self.song.eval_auto_target(
+                        AutomationTarget::ChannelLevel { channel_id: ch.id },
+                        blk_tick,
+                    )
+                } else {
+                    None
+                };
+                let p = if self.routing.ch_has_auto_pan[ch_slot] {
+                    self.song.eval_auto_target(
+                        AutomationTarget::ChannelPan { channel_id: ch.id },
+                        blk_tick,
+                    )
+                } else {
+                    None
+                };
+                (l, p)
             } else {
-                target_channel_gains(&self.song, slot_idx)
+                (None, None)
             };
-            let automate = self.playing && !self.pattern_mode && !ch.volume.is_neutral();
-            let mut cur = self.lane_gains[slot_idx];
-            let mut peak = [0f32; 2];
-            for j in 0..n {
-                for c in 0..2 {
-                    let diff = target[c] - cur[c];
-                    if diff.abs() < 1e-6 {
-                        cur[c] = target[c];
-                    } else {
-                        cur[c] += diff * k;
+            let has_ch_auto_ov = lvl_ov.is_some() || pan_ov.is_some();
+            let target = if live_override {
+                pan_gains(ch.pan).map(|g| g * 0.8)
+            } else if !ch_audible {
+                [0.; 2]
+            } else if has_ch_auto_ov {
+                let lvl = lvl_ov.map_or_else(|| fader_to_gain(ch.level), normalized_to_fader_gain);
+                let pan = pan_ov.map_or_else(|| f32::from(ch.pan), |v| v * 200. - 100.);
+                pan_gains_f32(pan).map(|g| g * lvl)
+            } else {
+                target_channel_gains(&self.song, ch_slot)
+            };
+
+            let automate_curve = self.playing && !self.pattern_mode && !ch.volume.is_neutral();
+            let mut cur = self.ch_gains[ch_slot];
+            let dst_trk = &mut self.track_bufs[trk_idx][..n];
+            for (j, dst) in dst_trk.iter_mut().enumerate().take(n) {
+                if has_ch_auto_ov {
+                    cur = target;
+                } else {
+                    for c in 0..2 {
+                        let diff = target[c] - cur[c];
+                        if diff.abs() < 1e-6 {
+                            cur[c] = target[c];
+                        } else {
+                            cur[c] += diff * k;
+                        }
                     }
                 }
-                let env = if automate {
+                let env = if automate_curve {
                     let pos = loop_start + ((start_abs - loop_start) + j) % loop_len;
                     ch.volume.gain(pos, bar_frames)
                 } else {
                     1.
                 };
-                for c in 0..2 {
-                    let x = self.lane_buf[j][c] * env * cur[c];
-                    peak[c] = peak[c].max(x.abs());
-                    self.mix_buf[j][c] += x;
+                dst[0] += self.lane_buf[j][0] * env * cur[0];
+                dst[1] += self.lane_buf[j][1] * env * cur[1];
+            }
+            self.ch_gains[ch_slot] = cur;
+        }
+
+        // Step 2: process mixer tracks in topological order (inserts, faders, sends, meters, master sum).
+        let mut overrides: [(usize, u8, f32); MAX_SLOTS * 2] = [(0, 0, 0.); MAX_SLOTS * 2];
+        for t_pos in 0..self.routing.track_order_len {
+            let trk_idx = self.routing.track_order[t_pos];
+            if trk_idx >= trk_count {
+                continue;
+            }
+            let trk = &self.song.mixer_tracks[trk_idx];
+            let mut ov_len = 0usize;
+            if playing_auto && self.routing.track_has_auto_insert[trk_idx] {
+                for clip in &self.song.auto_clips {
+                    if let AutomationTarget::InsertParam {
+                        track_id,
+                        slot,
+                        param,
+                    } = clip.target
+                        && track_id == trk.id
+                        && let Some(val) = clip.eval_at_tick(blk_tick)
+                    {
+                        let slot_u = usize::from(slot);
+                        if let Some(existing) = overrides[..ov_len]
+                            .iter_mut()
+                            .find(|(s, p, _)| *s == slot_u && *p == param)
+                        {
+                            existing.2 = val;
+                        } else if ov_len < overrides.len() {
+                            overrides[ov_len] = (slot_u, param, val);
+                            ov_len += 1;
+                        }
+                    }
                 }
             }
-            self.lane_gains[slot_idx] = cur;
-            *meter_slot = peak;
+
+            let sc_slice =
+                self.routing.track_needs_sc[trk_idx].then_some(&self.sc_bufs[trk_idx][..n]);
+            self.track_chains[trk_idx].process_block_ex(
+                &trk.inserts,
+                self.song.bpm,
+                &mut self.track_bufs[trk_idx][..n],
+                sc_slice,
+                &overrides[..ov_len],
+            );
+
+            let audible = self.song.track_audible(trk_idx);
+            let live_override = !self.playing && has_live_trk[trk_idx] && !audible;
+            let can_sc_send = self.routing.track_can_sc_send[trk_idx];
+            let (lvl_ov, pan_ov) = if playing_auto
+                && !live_override
+                && (self.routing.track_has_auto_level[trk_idx]
+                    || self.routing.track_has_auto_pan[trk_idx])
+            {
+                let l = if self.routing.track_has_auto_level[trk_idx] {
+                    self.song.eval_auto_target(
+                        AutomationTarget::TrackLevel { track_id: trk.id },
+                        blk_tick,
+                    )
+                } else {
+                    None
+                };
+                let p = if self.routing.track_has_auto_pan[trk_idx] {
+                    self.song
+                        .eval_auto_target(AutomationTarget::TrackPan { track_id: trk.id }, blk_tick)
+                } else {
+                    None
+                };
+                (l, p)
+            } else {
+                (None, None)
+            };
+            let has_trk_auto_ov = lvl_ov.is_some() || pan_ov.is_some();
+            let target = if live_override {
+                pan_gains(trk.pan).map(|g| g * 0.8)
+            } else if !audible && !can_sc_send {
+                [0.; 2]
+            } else if has_trk_auto_ov {
+                let lvl = lvl_ov.map_or_else(|| fader_to_gain(trk.level), normalized_to_fader_gain);
+                let pan = pan_ov.map_or_else(|| f32::from(trk.pan), |v| v * 200. - 100.);
+                pan_gains_f32(pan).map(|g| g * lvl)
+            } else {
+                pan_gains(trk.pan).map(|g| g * fader_to_gain(trk.level))
+            };
+
+            let mut cur = self.track_gains[trk_idx];
+            let mut peak = [0f32; 2];
+            for j in 0..n {
+                if has_trk_auto_ov {
+                    cur = target;
+                } else {
+                    for c in 0..2 {
+                        let diff = target[c] - cur[c];
+                        if diff.abs() < 1e-6 {
+                            cur[c] = target[c];
+                        } else {
+                            cur[c] += diff * k;
+                        }
+                    }
+                }
+                let x0 = self.track_bufs[trk_idx][j][0] * cur[0];
+                let x1 = self.track_bufs[trk_idx][j][1] * cur[1];
+                self.lane_buf[j] = [x0, x1];
+                if audible || live_override {
+                    peak[0] = peak[0].max(x0.abs());
+                    peak[1] = peak[1].max(x1.abs());
+                }
+            }
+            self.track_gains[trk_idx] = cur;
+            meters[trk_idx] = peak;
+
+            // Route post-fader samples into downstream sends and sidechain buffers.
+            for s_idx in 0..MAX_SENDS {
+                let Some((dst_idx, amt, is_sc)) = self.routing.send_targets[trk_idx][s_idx] else {
+                    break;
+                };
+                if dst_idx >= trk_count {
+                    continue;
+                }
+                if is_sc {
+                    if trk.mute
+                        || (trk.level == 0 && !self.routing.track_has_auto_level[trk_idx])
+                        || !self.routing.track_needs_sc[dst_idx]
+                    {
+                        continue;
+                    }
+                } else if !audible {
+                    continue;
+                }
+                let send_gain = if playing_auto && self.routing.send_has_auto[trk_idx][s_idx] {
+                    let dst_id = self.song.mixer_tracks[dst_idx].id;
+                    self.song
+                        .eval_auto_target(
+                            AutomationTarget::TrackSend {
+                                track_id: trk.id,
+                                to_track: dst_id,
+                            },
+                            blk_tick,
+                        )
+                        .unwrap_or_else(|| f32::from(amt) * 0.01)
+                } else {
+                    f32::from(amt) * 0.01
+                };
+                if send_gain == 0. {
+                    continue;
+                }
+                let dst = if is_sc {
+                    &mut self.sc_bufs[dst_idx][..n]
+                } else {
+                    &mut self.track_bufs[dst_idx][..n]
+                };
+                for (d, s) in dst.iter_mut().zip(&self.lane_buf[..n]) {
+                    d[0] += s[0] * send_gain;
+                    d[1] += s[1] * send_gain;
+                }
+            }
+
+            if (audible && trk.to_master) || live_override {
+                for (d, s) in self.mix_buf[..n].iter_mut().zip(&self.lane_buf[..n]) {
+                    d[0] += s[0];
+                    d[1] += s[1];
+                }
+            }
         }
 
         self.master_chain.process_block(
@@ -1322,15 +1744,26 @@ impl LiveEngine {
             &mut self.mix_buf[..n],
         );
 
-        let master_target = f32::from(self.song.master) * 0.01;
+        let master_ov = if playing_auto && self.routing.has_master_auto {
+            self.song
+                .eval_auto_target(AutomationTarget::MasterLevel, blk_tick)
+        } else {
+            None
+        };
+        let master_target =
+            master_ov.map_or_else(|| fader_to_gain(self.song.master), normalized_to_fader_gain);
         let mut master = self.master_gain;
         let mut master_peak = [0f32; 2];
         for (dst, src) in out.iter_mut().zip(&self.mix_buf[..n]) {
-            let diff = master_target - master;
-            if diff.abs() < 1e-6 {
+            if master_ov.is_some() {
                 master = master_target;
             } else {
-                master += diff * k;
+                let diff = master_target - master;
+                if diff.abs() < 1e-6 {
+                    master = master_target;
+                } else {
+                    master += diff * k;
+                }
             }
             for c in 0..2 {
                 let x = master * src[c] / (1. + src[c].abs());
@@ -1386,9 +1819,10 @@ impl LiveEngine {
 }
 
 /// Offline single-channel renderer sharing exact `VoiceKind`, `EnvelopeState`,
-/// `SynthVoice`, choke, slide and pan logic with `LiveEngine`.
+/// `SynthVoice`, choke, slide, pan, and synth automation logic with `LiveEngine`.
 /// Runs two loop passes and returns the second pass so wrapped tails, slides,
 /// and cross-boundary chokes match live playback.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_channel_offline(
     song: &Song,
     ch_slot: usize,
@@ -1397,6 +1831,7 @@ pub(crate) fn render_channel_offline(
     song_ticks: usize,
     bar_frames: usize,
     len: usize,
+    use_auto: bool,
 ) -> Option<Vec<[f32; 2]>> {
     let ch = &song.channels[ch_slot];
     let mut events: Vec<(usize, usize, Note)> = Vec::new();
@@ -1433,6 +1868,18 @@ pub(crate) fn render_channel_offline(
         return None;
     }
     events.sort_by_key(|(start, _, note)| (*start, u8::from(note.slide), note.pitch));
+
+    let has_synth_auto = use_auto
+        && ch.generator == Generator::Synth
+        && song.auto_clips.iter().any(|c| {
+            !c.muted
+                && matches!(
+                    c.target,
+                    AutomationTarget::SynthCutoff { channel_id }
+                    | AutomationTarget::SynthResonance { channel_id }
+                    if channel_id == ch.id
+                )
+        });
 
     let mut track = vec![[0.; 2]; len];
     let mut voices: Vec<Voice> = Vec::new();
@@ -1505,6 +1952,28 @@ pub(crate) fn render_channel_offline(
                 }
             }
 
+            if has_synth_auto {
+                let blk = (cursor / BLOCK) * BLOCK;
+                let blk_tick = (blk as f32 / bar_frames.max(1) as f32) * TICKS_PER_BAR as f32;
+                let c_ov = song
+                    .eval_auto_target(
+                        AutomationTarget::SynthCutoff { channel_id: ch.id },
+                        blk_tick,
+                    )
+                    .map(auto_cutoff_hz);
+                let r_ov = song
+                    .eval_auto_target(
+                        AutomationTarget::SynthResonance { channel_id: ch.id },
+                        blk_tick,
+                    )
+                    .map(auto_res_value);
+                for v in &mut voices {
+                    if let VoiceKind::Synth(sv) = &mut v.kind {
+                        sv.set_filter_override(c_ov, r_ov);
+                    }
+                }
+            }
+
             let n = next_boundary - cursor;
             chunk_buf[..n].fill([0.; 2]);
             voices.retain_mut(|v| !step_voice(v, source, &mut chunk_buf[..n]));
@@ -1515,9 +1984,6 @@ pub(crate) fn render_channel_offline(
         }
     }
 
-    if ch.inserts.active() {
-        ch.inserts.process(&mut track, song.bpm);
-    }
     Some(track)
 }
 
@@ -1530,9 +1996,11 @@ fn sample_changed(a: Option<&crate::Sample>, b: Option<&crate::Sample>) -> bool 
 }
 
 fn target_channel_gains(song: &Song, index: usize) -> [f32; 2] {
-    if !song.audible(index) {
+    let Some(ch) = song.channels.get(index) else {
+        return [0.; 2];
+    };
+    if ch.mute || (!ch.solo && song.channels.iter().any(|c| c.solo)) {
         return [0.; 2];
     }
-    let ch = &song.channels[index];
-    pan_gains(ch.pan).map(|g| g * f32::from(ch.level) / 100.)
+    pan_gains(ch.pan).map(|g| g * fader_to_gain(ch.level))
 }

@@ -11,11 +11,16 @@ use std::{
 
 fn main() {
     let mut song = Song::default();
-    if std::env::args().any(|arg| arg == "--synth") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--synth") {
+        let trk6 = song.channels[6].mixer_track;
+        let trk7 = song.channels[7].mixer_track;
         song.channels[6] =
             oxyloops_song::Channel::new(song.channels[6].id, oxyloops_song::Generator::Synth);
+        song.channels[6].mixer_track = trk6;
         song.channels[7] =
             oxyloops_song::Channel::new(song.channels[7].id, oxyloops_song::Generator::Synth);
+        song.channels[7].mixer_track = trk7;
         let (sub, sub_env) = oxyloops_song::synth::SynthPreset::SubBass.apply();
         song.channels[6].synth = sub;
         song.channels[6].envelope = sub_env;
@@ -55,14 +60,19 @@ fn main() {
     }
     song.channels[0].volume.set(0, 0);
 
-    if std::env::args().any(|arg| arg == "--effects") {
-        let mut settings = Effect::DEFAULTS;
-        settings[0] = Effect::Eq {
-            low: 3,
-            mid: -2,
-            high: 1,
-        };
-        song.master_inserts.slots = settings
+    if args.iter().any(|arg| arg == "--effects") {
+        // Keep the 4 classic inserts (Eq, Compressor, Reverb, Delay) for direct PR #9 comparison.
+        let classic = [
+            Effect::Eq {
+                low: 3,
+                mid: -2,
+                high: 1,
+            },
+            Effect::DEFAULTS[2],
+            Effect::DEFAULTS[5],
+            Effect::DEFAULTS[6],
+        ];
+        song.master_inserts.slots = classic
             .into_iter()
             .map(|effect| Insert {
                 bypass: false,
@@ -70,8 +80,119 @@ fn main() {
             })
             .collect();
     }
+
+    if args.iter().any(|arg| arg == "--mixer") {
+        let drum_bus = song.add_mixer_track(Some("Drum Bus".into())).unwrap();
+        let rev_bus = song.add_mixer_track(Some("Reverb Send".into())).unwrap();
+        let drum_bus_id = song.mixer_tracks[drum_bus].id;
+        let rev_bus_id = song.mixer_tracks[rev_bus].id;
+        let kick_id = song.mixer_tracks[0].id;
+        let bass_id = song.mixer_tracks[6].id;
+
+        for i in 0..6 {
+            let src_id = song.mixer_tracks[i].id;
+            song.mixer_tracks[i].to_master = false;
+            song.set_send(src_id, drum_bus_id, 100, false).unwrap();
+        }
+        song.set_send(drum_bus_id, rev_bus_id, 30, false).unwrap();
+        song.set_send(kick_id, bass_id, 100, true).unwrap();
+
+        song.mixer_tracks[drum_bus].inserts.slots = vec![
+            Insert {
+                bypass: false,
+                effect: Effect::ParametricEq {
+                    bands: oxyloops_song::effects::EqBand::DEFAULT_SEVEN,
+                },
+            },
+            Insert {
+                bypass: false,
+                effect: Effect::Saturator {
+                    drive: 35,
+                    tone: 15,
+                    output: 0,
+                    mix: 80,
+                },
+            },
+        ];
+        if let Effect::ParametricEq { bands } =
+            &mut song.mixer_tracks[drum_bus].inserts.slots[0].effect
+        {
+            bands[0].enabled = true;
+            bands[2].gain_db = -3;
+            bands[5].gain_db = 4;
+        }
+        song.mixer_tracks[rev_bus].inserts.slots = vec![
+            Insert {
+                bypass: false,
+                effect: Effect::DEFAULTS[5],
+            },
+            Insert {
+                bypass: false,
+                effect: Effect::Filter {
+                    mode: oxyloops_song::synth::FilterMode::LowPass,
+                    cutoff: 3200,
+                    resonance: 25,
+                    drive: 15,
+                    mix: 100,
+                },
+            },
+        ];
+        song.mixer_tracks[6].inserts.slots = vec![
+            Insert {
+                bypass: false,
+                effect: Effect::Compressor {
+                    threshold: -24,
+                    ratio: 6,
+                    attack: 5,
+                    release: 120,
+                    makeup: 2,
+                    sidechain: true,
+                },
+            },
+            Insert {
+                bypass: false,
+                effect: Effect::ParametricEq {
+                    bands: oxyloops_song::effects::EqBand::DEFAULT_SEVEN,
+                },
+            },
+        ];
+
+        // Automation clips modulating track volume, filter cutoff, and master volume.
+        if let Some(id) = song.add_auto_clip(
+            oxyloops_song::AutomationTarget::TrackLevel {
+                track_id: drum_bus_id,
+            },
+            4,
+            0,
+            64,
+            0.8,
+        ) && let Some(clip) = song.auto_clips.iter_mut().find(|c| c.id == id)
+        {
+            clip.points[0].value = 0.6;
+            clip.points[0].tension = 0.4;
+            clip.points[1].value = 0.85;
+        }
+        if let Some(id) = song.add_auto_clip(
+            oxyloops_song::AutomationTarget::InsertParam {
+                track_id: rev_bus_id,
+                slot: 1,
+                param: 0,
+            },
+            5,
+            0,
+            64,
+            0.5,
+        ) && let Some(clip) = song.auto_clips.iter_mut().find(|c| c.id == id)
+        {
+            clip.points[0].value = 0.25;
+            clip.points[1].value = 0.9;
+        }
+        song.add_auto_clip(oxyloops_song::AutomationTarget::MasterLevel, 6, 0, 64, 0.8);
+    }
+
     for bars in [1, 8, 32] {
         song.bars = bars;
+        song.validate().unwrap();
         let start = Instant::now();
         for _ in 0..10 {
             black_box(song.render(None));
@@ -83,6 +204,7 @@ fn main() {
     }
 
     song.bars = 32;
+    song.validate().unwrap();
     let mut engine = LiveEngine::new(song);
     engine.apply_command(Command::SetPlaying(true));
     let mut buf = [[0f32; 2]; BLOCK];

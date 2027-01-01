@@ -112,6 +112,9 @@ struct Studio {
     playlist_snap: usize,
     selected_clip: Option<u32>,
     clip_drag: Option<ui::ClipDrag>,
+    selected_auto_clip: Option<u32>,
+    auto_drag: Option<ui::AutoDrag>,
+    eq_band: usize,
     ruler_drag_bar: Option<usize>,
     pr_snap: u32,
     pr_zoom_x: f32,
@@ -173,6 +176,9 @@ impl Studio {
             playlist_snap: 16,
             selected_clip: None,
             clip_drag: None,
+            selected_auto_clip: None,
+            auto_drag: None,
+            eq_band: 2,
             ruler_drag_bar: None,
             pr_snap: TICKS_PER_STEP as u32,
             pr_zoom_x: 512.,
@@ -210,12 +216,14 @@ impl Studio {
     fn clamp_selection(&mut self) {
         self.song.clamp_loop_range();
         let max_ch = self.song.channels.len().saturating_sub(1);
+        let max_trk = self.song.mixer_tracks.len().saturating_sub(1);
         let max_pat = self.song.patterns.len().saturating_sub(1);
         self.channel = self.channel.min(max_ch);
         self.pattern = self.pattern.min(max_pat);
         if let Some(bus) = &mut self.bus {
-            *bus = (*bus).min(max_ch);
+            *bus = (*bus).min(max_trk);
         }
+        self.eq_band = self.eq_band.min(6);
         self.playlist_zoom = self.playlist_zoom.clamp(48., 320.);
         self.pr_zoom_x = self.pr_zoom_x.clamp(192., 1536.);
         self.pr_row_h = self.pr_row_h.clamp(10., 28.);
@@ -224,6 +232,12 @@ impl Studio {
             .is_some_and(|id| !self.song.clips.iter().any(|c| c.id == id))
         {
             self.selected_clip = None;
+        }
+        if self
+            .selected_auto_clip
+            .is_some_and(|id| !self.song.auto_clips.iter().any(|c| c.id == id))
+        {
+            self.selected_auto_clip = None;
         }
         let pat_steps = self.song.patterns[self.pattern].steps() as u16;
         let pat_ticks = self.song.patterns[self.pattern].ticks() as u32;
@@ -291,6 +305,9 @@ impl Studio {
                 self.pattern = 0;
                 self.selected_clip = None;
                 self.clip_drag = None;
+                self.selected_auto_clip = None;
+                self.auto_drag = None;
+                self.eq_band = 2;
                 self.ruler_drag_bar = None;
                 self.selected_notes.clear();
                 self.pr_drag = None;
@@ -500,6 +517,29 @@ fn main() -> eframe::Result<()> {
             studio.view = view;
             studio.browser_open = browser_open;
             studio.audio_modal = audio_modal;
+            if view == View::Mixer
+                && let Some((ti, si)) =
+                    studio
+                        .song
+                        .mixer_tracks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ti, t)| {
+                            t.inserts
+                                .slots
+                                .iter()
+                                .position(|s| {
+                                    matches!(
+                                        s.effect,
+                                        oxyloops_song::effects::Effect::ParametricEq { .. }
+                                    )
+                                })
+                                .map(|si| (ti, si))
+                        })
+            {
+                studio.bus = Some(ti);
+                studio.slot = si;
+            }
             if let Some(lane) = pianoroll_lane {
                 studio.editor_mode = EditorMode::PianoRoll;
                 studio.focus = true;

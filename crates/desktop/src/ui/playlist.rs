@@ -1,5 +1,8 @@
 use super::*;
-use oxyloops_song::{Clip, MAX_CLIPS, MAX_PLAYLIST_TRACKS, Pattern, Song};
+use oxyloops_song::{
+    AutoPoint, AutomationClip, AutomationTarget, Clip, MAX_AUTO_CLIPS, MAX_AUTO_POINTS, MAX_CLIPS,
+    MAX_FADER, MAX_PLAYLIST_TRACKS, Pattern, Song, TICKS_PER_STEP, effects,
+};
 
 const HEAD_W: f32 = 166.;
 const RULER_H: f32 = 28.;
@@ -26,6 +29,27 @@ pub(crate) enum ClipDragKind {
 pub(crate) struct ClipDrag {
     pub(crate) clip_id: u32,
     pub(crate) kind: ClipDragKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AutoDrag {
+    Move {
+        clip_id: u32,
+        grab_step_offset: isize,
+    },
+    ResizeRight {
+        clip_id: u32,
+    },
+    Point {
+        clip_id: u32,
+        point_idx: usize,
+    },
+}
+
+enum AutoAction {
+    ToggleMute(u32),
+    ResetFlat(u32),
+    Delete(u32),
 }
 
 enum ClipAction {
@@ -72,6 +96,8 @@ impl Studio {
         let active_pat_bars = self.song.patterns[self.pattern].bars;
 
         let mut clip_action: Option<ClipAction> = None;
+        let mut auto_action: Option<AutoAction> = None;
+        let mut create_auto: Option<(AutomationTarget, f32)> = None;
 
         // Toolbar row: Arrangement info, snap, zoom, loop, track, automation & clip actions.
         ui.horizontal_wrapped(|ui| {
@@ -138,56 +164,211 @@ impl Studio {
             {
                 self.song.add_playlist_track();
             }
+
+            // Universal automation clip creator menu.
+            let can_auto = self.song.auto_clips.len() < MAX_AUTO_CLIPS;
+            ui.add_enabled_ui(can_auto, |ui| {
+                ui.menu_button("+ Auto", |ui| {
+                    let ch = &self.song.channels[self.channel];
+                    ui.label(
+                        RichText::new(format!("Channel: {}", ch.name))
+                            .small()
+                            .color(DIM),
+                    );
+                    if ui.button("Channel Volume").clicked() {
+                        create_auto = Some((
+                            AutomationTarget::ChannelLevel { channel_id: ch.id },
+                            f32::from(ch.level) / f32::from(MAX_FADER),
+                        ));
+                        ui.close_menu();
+                    }
+                    if ui.button("Channel Pan").clicked() {
+                        create_auto = Some((
+                            AutomationTarget::ChannelPan { channel_id: ch.id },
+                            (f32::from(ch.pan) + 100.) / 200.,
+                        ));
+                        ui.close_menu();
+                    }
+                    if ch.generator == Generator::Synth {
+                        if ui.button("Synth Cutoff").clicked() {
+                            let hz = f32::from(ch.synth.filter.cutoff).clamp(60., 18_000.);
+                            let norm = (hz / 60.).ln() / (18_000f32 / 60.).ln();
+                            create_auto = Some((
+                                AutomationTarget::SynthCutoff { channel_id: ch.id },
+                                norm.clamp(0., 1.),
+                            ));
+                            ui.close_menu();
+                        }
+                        if ui.button("Synth Resonance").clicked() {
+                            create_auto = Some((
+                                AutomationTarget::SynthResonance { channel_id: ch.id },
+                                (f32::from(ch.synth.filter.resonance) / 90.).clamp(0., 1.),
+                            ));
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    ui.menu_button("Mixer Tracks", |ui| {
+                        for (ti, trk) in self.song.mixer_tracks.iter().enumerate() {
+                            ui.menu_button(format!("{}: {}", ti + 1, trk.name), |ui| {
+                                if ui.button("Track Volume").clicked() {
+                                    create_auto = Some((
+                                        AutomationTarget::TrackLevel { track_id: trk.id },
+                                        f32::from(trk.level) / f32::from(MAX_FADER),
+                                    ));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Track Pan").clicked() {
+                                    create_auto = Some((
+                                        AutomationTarget::TrackPan { track_id: trk.id },
+                                        (f32::from(trk.pan) + 100.) / 200.,
+                                    ));
+                                    ui.close_menu();
+                                }
+                                for send in &trk.sends {
+                                    let dst_name = self
+                                        .song
+                                        .mixer_tracks
+                                        .iter()
+                                        .find(|t| t.id == send.to_track)
+                                        .map_or("Track", |t| t.name.as_str());
+                                    if ui.button(format!("Send -> {dst_name}")).clicked() {
+                                        create_auto = Some((
+                                            AutomationTarget::TrackSend {
+                                                track_id: trk.id,
+                                                to_track: send.to_track,
+                                            },
+                                            f32::from(send.amount) * 0.01,
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                }
+                                for (si, slot) in trk.inserts.slots.iter().enumerate() {
+                                    let params = effects::automatable_params(slot.effect);
+                                    if params.is_empty() {
+                                        continue;
+                                    }
+                                    ui.menu_button(
+                                        format!("S{} {}", si + 1, slot.effect.short_title()),
+                                        |ui| {
+                                            for &(param, label) in params {
+                                                if ui.button(label).clicked() {
+                                                    create_auto = Some((
+                                                        AutomationTarget::InsertParam {
+                                                            track_id: trk.id,
+                                                            slot: si as u8,
+                                                            param,
+                                                        },
+                                                        0.5,
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Master Volume").clicked() {
+                        create_auto = Some((
+                            AutomationTarget::MasterLevel,
+                            f32::from(self.song.master) / f32::from(MAX_FADER),
+                        ));
+                        ui.close_menu();
+                    }
+                });
+            });
+
             ui.toggle_value(&mut self.automate, "Vol auto")
-                .on_hover_text("Toggle channel volume automation");
+                .on_hover_text("Toggle legacy bar volume curve");
 
             ui.separator();
-            let sel = self
-                .selected_clip
-                .and_then(|id| self.song.clips.iter().find(|c| c.id == id))
-                .cloned();
-            let can_unique = sel.is_some() && self.song.patterns.len() < MAX_PATTERNS;
-            let can_split = sel.as_ref().is_some_and(|c| {
-                self.song.patterns.len() < MAX_PATTERNS
-                    && active_channels_in_pattern(&self.song, c.pattern_id) >= 2
-            });
-            let sel_muted = sel.as_ref().is_some_and(|c| c.muted);
-            if ui
-                .add_enabled(can_unique, Button::new("Unique"))
-                .on_hover_text("Make selected clip reference a unique pattern copy")
-                .clicked()
-                && let Some(c) = &sel
+            if let Some(auto_id) = self.selected_auto_clip
+                && let Some(auto_idx) = self.song.auto_clips.iter().position(|c| c.id == auto_id)
             {
-                clip_action = Some(ClipAction::MakeUnique(c.id));
-            }
-            if ui
-                .add_enabled(can_split, Button::new("Split"))
-                .on_hover_text("Split selected clip into one pattern per active channel")
-                .clicked()
-                && let Some(c) = &sel
-            {
-                clip_action = Some(ClipAction::Split(c.id));
-            }
-            let mute_btn = if sel_muted {
-                accent("Muted", COLORS[4])
+                let a_muted = self.song.auto_clips[auto_idx].muted;
+                let mute_btn = if a_muted {
+                    accent("Muted", COLORS[4])
+                } else {
+                    Button::new("Mute")
+                };
+                if ui
+                    .add(mute_btn)
+                    .on_hover_text("Mute or unmute automation clip")
+                    .clicked()
+                {
+                    auto_action = Some(AutoAction::ToggleMute(auto_id));
+                }
+                if let Some(first_pt) = self.song.auto_clips[auto_idx].points.first() {
+                    let mut tension = first_pt.tension;
+                    ui.label("Tens");
+                    if ui
+                        .add(Slider::new(&mut tension, -1.0..=1.0).max_decimals(2))
+                        .on_hover_text("Segment curve tension (0 = linear)")
+                        .changed()
+                    {
+                        for pt in &mut self.song.auto_clips[auto_idx].points {
+                            pt.tension = tension;
+                        }
+                    }
+                }
+                if ui
+                    .button("Del")
+                    .on_hover_text("Delete selected automation clip (Delete)")
+                    .clicked()
+                {
+                    auto_action = Some(AutoAction::Delete(auto_id));
+                }
             } else {
-                Button::new("Mute")
-            };
-            if ui
-                .add_enabled(sel.is_some(), mute_btn)
-                .on_hover_text("Mute or unmute selected clip")
-                .clicked()
-                && let Some(c) = &sel
-            {
-                clip_action = Some(ClipAction::ToggleMute(c.id));
-            }
-            if ui
-                .add_enabled(sel.is_some(), Button::new("Del"))
-                .on_hover_text("Delete selected clip (Delete)")
-                .clicked()
-                && let Some(c) = &sel
-            {
-                clip_action = Some(ClipAction::Delete(c.id));
+                let sel = self
+                    .selected_clip
+                    .and_then(|id| self.song.clips.iter().find(|c| c.id == id))
+                    .cloned();
+                let can_unique = sel.is_some() && self.song.patterns.len() < MAX_PATTERNS;
+                let can_split = sel.as_ref().is_some_and(|c| {
+                    self.song.patterns.len() < MAX_PATTERNS
+                        && active_channels_in_pattern(&self.song, c.pattern_id) >= 2
+                });
+                let sel_muted = sel.as_ref().is_some_and(|c| c.muted);
+                if ui
+                    .add_enabled(can_unique, Button::new("Unique"))
+                    .on_hover_text("Make selected clip reference a unique pattern copy")
+                    .clicked()
+                    && let Some(c) = &sel
+                {
+                    clip_action = Some(ClipAction::MakeUnique(c.id));
+                }
+                if ui
+                    .add_enabled(can_split, Button::new("Split"))
+                    .on_hover_text("Split selected clip into one pattern per active channel")
+                    .clicked()
+                    && let Some(c) = &sel
+                {
+                    clip_action = Some(ClipAction::Split(c.id));
+                }
+                let mute_btn = if sel_muted {
+                    accent("Muted", COLORS[4])
+                } else {
+                    Button::new("Mute")
+                };
+                if ui
+                    .add_enabled(sel.is_some(), mute_btn)
+                    .on_hover_text("Mute or unmute selected clip")
+                    .clicked()
+                    && let Some(c) = &sel
+                {
+                    clip_action = Some(ClipAction::ToggleMute(c.id));
+                }
+                if ui
+                    .add_enabled(sel.is_some(), Button::new("Del"))
+                    .on_hover_text("Delete selected clip (Delete)")
+                    .clicked()
+                    && let Some(c) = &sel
+                {
+                    clip_action = Some(ClipAction::Delete(c.id));
+                }
             }
         });
 
@@ -706,6 +887,7 @@ impl Studio {
                                 if let Some(lr) = &left_resp {
                                     if lr.drag_started() {
                                         self.selected_clip = Some(c.id);
+                                        self.selected_auto_clip = None;
                                         self.clip_drag = Some(ClipDrag {
                                             clip_id: c.id,
                                             kind: ClipDragKind::ResizeLeft {
@@ -745,6 +927,7 @@ impl Studio {
                                     }
                                     if lr.clicked() || lr.secondary_clicked() {
                                         self.selected_clip = Some(c.id);
+                                        self.selected_auto_clip = None;
                                         clip_interacted = true;
                                     }
                                 }
@@ -753,6 +936,7 @@ impl Studio {
                                 if let Some(rr) = &right_resp {
                                     if rr.drag_started() {
                                         self.selected_clip = Some(c.id);
+                                        self.selected_auto_clip = None;
                                         self.clip_drag = Some(ClipDrag {
                                             clip_id: c.id,
                                             kind: ClipDragKind::ResizeRight,
@@ -778,6 +962,7 @@ impl Studio {
                                     }
                                     if rr.clicked() || rr.secondary_clicked() {
                                         self.selected_clip = Some(c.id);
+                                        self.selected_auto_clip = None;
                                         clip_interacted = true;
                                     }
                                 }
@@ -844,10 +1029,12 @@ impl Studio {
                                 }
                                 if body_resp.secondary_clicked() {
                                     self.selected_clip = Some(c.id);
+                                        self.selected_auto_clip = None;
                                     clip_interacted = true;
                                 } else if body_resp.clicked() {
                                     clip_interacted = true;
                                     self.selected_clip = Some(c.id);
+                                        self.selected_auto_clip = None;
                                     let mods = ui.input(|i| i.modifiers);
                                     if mods.alt {
                                         clip_action = Some(ClipAction::ToggleMute(c.id));
@@ -908,6 +1095,393 @@ impl Studio {
                                         ui.close_menu();
                                     }
                                 });
+                            }
+
+                            // Render universal automation clips on playlist tracks.
+                            let mut auto_draw_order: Vec<AutomationClip> =
+                                self.song.auto_clips.clone();
+                            auto_draw_order
+                                .sort_by_key(|a| Some(a.id) == self.selected_auto_clip);
+                            for a in auto_draw_order {
+                                let t_muted = self
+                                    .song
+                                    .playlist_tracks
+                                    .get(a.track)
+                                    .is_some_and(|t| t.mute);
+                                let base_color = COLORS[a.color % 8];
+                                let tint = if !a.muted && !t_muted {
+                                    base_color
+                                } else {
+                                    DIM
+                                };
+                                let selected = self.selected_auto_clip == Some(a.id);
+                                let x0 = gr.left() + a.start_step as f32 * px_per_step;
+                                let x1 = gr.left()
+                                    + (a.start_step + a.length_steps) as f32 * px_per_step;
+                                let y0 = gr.top() + RULER_H + a.track as f32 * ROW_H + 2.;
+                                let rect =
+                                    Rect::from_min_max(pos2(x0, y0), pos2(x1, y0 + ROW_H - 5.));
+                                let header_h = 11.;
+                                let header_rect = Rect::from_min_max(
+                                    rect.min,
+                                    pos2(rect.right(), rect.top() + header_h),
+                                );
+                                let body_rect = Rect::from_min_max(
+                                    pos2(rect.left(), rect.top() + header_h),
+                                    rect.max,
+                                );
+
+                                let body_resp = ui.interact(
+                                    body_rect,
+                                    ui.id().with(("auto_body", a.id)),
+                                    Sense::click(),
+                                );
+                                let head_resp = ui.interact(
+                                    header_rect,
+                                    ui.id().with(("auto_head", a.id)),
+                                    Sense::click_and_drag(),
+                                );
+                                let right_resp = if rect.width() >= 14. {
+                                    let edge_w = (rect.width() * 0.15).clamp(4., 8.);
+                                    Some(ui.interact(
+                                        Rect::from_min_max(
+                                            pos2(rect.right() - edge_w, rect.top()),
+                                            rect.max,
+                                        ),
+                                        ui.id().with(("auto_r", a.id)),
+                                        Sense::click_and_drag(),
+                                    ))
+                                } else {
+                                    None
+                                };
+
+                                let ap = ui.painter().with_clip_rect(ui.clip_rect().intersect(gr));
+                                ap.rect_filled(
+                                    rect,
+                                    3.,
+                                    PANEL.lerp_to_gamma(tint, if a.muted { 0.10 } else { 0.18 }),
+                                );
+                                ap.rect_filled(header_rect, 2., tint.gamma_multiply(0.55));
+                                if rect.width() >= 20. {
+                                    let caption = if a.muted {
+                                        format!("{} [M]", a.name)
+                                    } else {
+                                        a.name.clone()
+                                    };
+                                    let tp = ui.painter().with_clip_rect(
+                                        header_rect
+                                            .shrink2(vec2(3., 0.))
+                                            .intersect(ui.clip_rect()),
+                                    );
+                                    tp.text(
+                                        pos2(header_rect.left() + 3., header_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        caption,
+                                        FontId::proportional(9.5),
+                                        if selected { BG } else { TEXT },
+                                    );
+                                }
+
+                                // Curve plot area inside lower body of the clip.
+                                let plot = body_rect.shrink2(vec2(2., 2.));
+                                let start_tick = (a.start_step * TICKS_PER_STEP) as f32;
+                                let len_ticks = (a.length_steps * TICKS_PER_STEP).max(1) as f32;
+                                let samples = ((plot.width() / 6.).ceil() as usize).clamp(16, 64);
+                                let mut curve_pts = Vec::with_capacity(samples);
+                                let mut active_eval = a.clone();
+                                active_eval.muted = false;
+                                for s_i in 0..samples {
+                                    let u = s_i as f32 / (samples - 1) as f32;
+                                    let abs_t = start_tick + (u * (len_ticks - 0.01)).max(0.);
+                                    let val = active_eval.eval_at_tick(abs_t).unwrap_or(0.);
+                                    let px = plot.left() + u * plot.width();
+                                    let py = plot.bottom() - val * plot.height();
+                                    curve_pts.push(pos2(px, py));
+                                }
+                                for pair in curve_pts.windows(2) {
+                                    let poly = vec![
+                                        pair[0],
+                                        pair[1],
+                                        pos2(pair[1].x, plot.bottom()),
+                                        pos2(pair[0].x, plot.bottom()),
+                                    ];
+                                    ap.add(Shape::convex_polygon(
+                                        poly,
+                                        tint.gamma_multiply(0.18),
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                ap.add(Shape::line(curve_pts, Stroke::new(1.5, tint)));
+
+                                // Breakpoint handles: drag to move, right-click to delete.
+                                let mut pt_interacted = false;
+                                let mut remove_pt: Option<usize> = None;
+                                for (p_idx, pt) in a.points.iter().enumerate() {
+                                    let px = plot.left()
+                                        + (pt.tick as f32 / len_ticks).clamp(0., 1.) * plot.width();
+                                    let py = plot.bottom() - pt.value.clamp(0., 1.) * plot.height();
+                                    let center = pos2(px, py);
+                                    let hit = Rect::from_center_size(center, vec2(10., 10.));
+                                    let pr = ui.interact(
+                                        hit,
+                                        ui.id().with(("auto_pt", a.id, p_idx)),
+                                        Sense::click_and_drag(),
+                                    );
+                                    if pr.secondary_clicked() && a.points.len() > 1 {
+                                        remove_pt = Some(p_idx);
+                                        pt_interacted = true;
+                                        clip_interacted = true;
+                                    }
+                                    if pr.drag_started() || pr.clicked() {
+                                        self.selected_auto_clip = Some(a.id);
+                                        self.selected_clip = None;
+                                        if pr.drag_started() {
+                                            self.auto_drag = Some(AutoDrag::Point {
+                                                clip_id: a.id,
+                                                point_idx: p_idx,
+                                            });
+                                        }
+                                        pt_interacted = true;
+                                        clip_interacted = true;
+                                    }
+                                    if pr.dragged()
+                                        && let (Some(AutoDrag::Point { clip_id, point_idx }), Some(pos)) =
+                                            (self.auto_drag, pr.interact_pointer_pos())
+                                        && clip_id == a.id
+                                        && point_idx == p_idx
+                                        && let Some(target) = self
+                                            .song
+                                            .auto_clips
+                                            .iter_mut()
+                                            .find(|c| c.id == a.id)
+                                    {
+                                        let max_t = (target.length_steps * TICKS_PER_STEP) as u32;
+                                        let min_t = if p_idx > 0 {
+                                            target.points[p_idx - 1].tick
+                                        } else {
+                                            0
+                                        };
+                                        let upper_t = if p_idx + 1 < target.points.len() {
+                                            target.points[p_idx + 1].tick
+                                        } else {
+                                            max_t
+                                        };
+                                        let new_t = (((pos.x - plot.left()) / plot.width().max(1.))
+                                            .clamp(0., 1.)
+                                            * max_t as f32)
+                                            .round() as u32;
+                                        let new_v = ((plot.bottom() - pos.y)
+                                            / plot.height().max(1.))
+                                        .clamp(0., 1.);
+                                        if let Some(mp) = target.points.get_mut(p_idx) {
+                                            mp.tick = new_t.clamp(min_t, upper_t);
+                                            mp.value = new_v;
+                                        }
+                                        pt_interacted = true;
+                                        clip_interacted = true;
+                                    }
+                                    if pr.drag_stopped() {
+                                        self.auto_drag = None;
+                                        clip_interacted = true;
+                                    }
+                                    let is_hot = pr.hovered() || pr.dragged();
+                                    ap.circle_filled(
+                                        center,
+                                        if is_hot || selected { 4.2 } else { 3.2 },
+                                        if is_hot { TEXT } else { tint },
+                                    );
+                                    ap.circle_stroke(center, 3.8, Stroke::new(1., BG));
+                                }
+                                if let Some(rm) = remove_pt
+                                    && let Some(target) =
+                                        self.song.auto_clips.iter_mut().find(|c| c.id == a.id)
+                                    && target.points.len() > 1
+                                {
+                                    target.points.remove(rm);
+                                }
+
+                                // Right-edge resize scaling breakpoints proportionally.
+                                if let Some(rr) = &right_resp {
+                                    if rr.hovered() || rr.dragged() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                                    }
+                                    if rr.drag_started() {
+                                        self.selected_auto_clip = Some(a.id);
+                                        self.selected_clip = None;
+                                        self.auto_drag =
+                                            Some(AutoDrag::ResizeRight { clip_id: a.id });
+                                        clip_interacted = true;
+                                    }
+                                    if rr.dragged()
+                                        && let (Some(AutoDrag::ResizeRight { clip_id }), Some(pos)) =
+                                            (self.auto_drag, rr.interact_pointer_pos())
+                                        && clip_id == a.id
+                                        && let Some(target) = self
+                                            .song
+                                            .auto_clips
+                                            .iter_mut()
+                                            .find(|c| c.id == a.id)
+                                    {
+                                        let end_step = snap_round(
+                                            (pos.x - gr.left()) / px_per_step,
+                                            self.playlist_snap,
+                                        );
+                                        let max_end = MAX_SONG_BARS * STEPS;
+                                        let min_end = (target.start_step + 1).min(max_end);
+                                        let new_len =
+                                            end_step.clamp(min_end, max_end) - target.start_step;
+                                        if new_len != target.length_steps && new_len > 0 {
+                                            let old_max =
+                                                (target.length_steps * TICKS_PER_STEP).max(1)
+                                                    as f64;
+                                            let new_max_u = (new_len * TICKS_PER_STEP) as u32;
+                                            let new_max = new_max_u as f64;
+                                            let last_i = target.points.len().saturating_sub(1);
+                                            for (pi, pt) in target.points.iter_mut().enumerate() {
+                                                if pi == 0 && pt.tick == 0 {
+                                                    pt.tick = 0;
+                                                } else if pi == last_i
+                                                    && pt.tick == old_max as u32
+                                                {
+                                                    pt.tick = new_max_u;
+                                                } else {
+                                                    pt.tick = ((pt.tick as f64 * new_max / old_max)
+                                                        .round()
+                                                        as u32)
+                                                        .min(new_max_u);
+                                                }
+                                            }
+                                            target.length_steps = new_len;
+                                            self.song.bars = self.song.bars.max(
+                                                (target.start_step + new_len)
+                                                    .div_ceil(STEPS)
+                                                    .min(MAX_SONG_BARS),
+                                            );
+                                        }
+                                        clip_interacted = true;
+                                    }
+                                    if rr.drag_stopped() {
+                                        self.auto_drag = None;
+                                        clip_interacted = true;
+                                    }
+                                }
+
+                                // Header move drag & selection.
+                                if head_resp.drag_started()
+                                    && let Some(pos) = head_resp.interact_pointer_pos()
+                                {
+                                    let pointer_step =
+                                        ((pos.x - gr.left()) / px_per_step).floor() as isize;
+                                    let grab_offset = pointer_step - a.start_step as isize;
+                                    self.selected_auto_clip = Some(a.id);
+                                    self.selected_clip = None;
+                                    self.auto_drag = Some(AutoDrag::Move {
+                                        clip_id: a.id,
+                                        grab_step_offset: grab_offset,
+                                    });
+                                    clip_interacted = true;
+                                }
+                                if head_resp.dragged()
+                                    && let (
+                                        Some(AutoDrag::Move {
+                                            clip_id,
+                                            grab_step_offset,
+                                        }),
+                                        Some(pos),
+                                    ) = (self.auto_drag, head_resp.interact_pointer_pos())
+                                    && clip_id == a.id
+                                    && let Some(target) = self
+                                        .song
+                                        .auto_clips
+                                        .iter_mut()
+                                        .find(|c| c.id == a.id)
+                                {
+                                    let raw = ((pos.x - gr.left()) / px_per_step).floor() as isize
+                                        - grab_step_offset;
+                                    let dest_step =
+                                        snap_round(raw.max(0) as f32, self.playlist_snap);
+                                    let dest_track = (((pos.y - gr.top() - RULER_H) / ROW_H).floor()
+                                        as isize)
+                                        .clamp(0, track_count.saturating_sub(1) as isize)
+                                        as usize;
+                                    let max_start =
+                                        (MAX_SONG_BARS * STEPS).saturating_sub(target.length_steps);
+                                    target.start_step = dest_step.min(max_start);
+                                    target.track = dest_track;
+                                    self.song.bars = self.song.bars.max(
+                                        (target.start_step + target.length_steps)
+                                            .div_ceil(STEPS)
+                                            .min(MAX_SONG_BARS),
+                                    );
+                                    clip_interacted = true;
+                                }
+                                if head_resp.drag_stopped() {
+                                    self.auto_drag = None;
+                                    clip_interacted = true;
+                                }
+                                if head_resp.clicked() || head_resp.secondary_clicked() {
+                                    self.selected_auto_clip = Some(a.id);
+                                    self.selected_clip = None;
+                                    clip_interacted = true;
+                                }
+
+                                // Double-click body to insert a new breakpoint.
+                                if !pt_interacted && body_resp.double_clicked()
+                                    && let Some(pos) = body_resp.interact_pointer_pos()
+                                    && let Some(target) = self
+                                        .song
+                                        .auto_clips
+                                        .iter_mut()
+                                        .find(|c| c.id == a.id)
+                                    && target.points.len() < MAX_AUTO_POINTS
+                                {
+                                    let max_t = (target.length_steps * TICKS_PER_STEP) as u32;
+                                    let tick = (((pos.x - plot.left()) / plot.width().max(1.))
+                                        .clamp(0., 1.)
+                                        * max_t as f32)
+                                        .round() as u32;
+                                    let value = ((plot.bottom() - pos.y) / plot.height().max(1.))
+                                        .clamp(0., 1.);
+                                    target.points.push(AutoPoint {
+                                        tick: tick.min(max_t),
+                                        value,
+                                        tension: 0.,
+                                    });
+                                    target.points.sort_by_key(|p| p.tick);
+                                    self.selected_auto_clip = Some(a.id);
+                                    self.selected_clip = None;
+                                    clip_interacted = true;
+                                } else if !pt_interacted
+                                    && (body_resp.clicked() || body_resp.secondary_clicked())
+                                {
+                                    self.selected_auto_clip = Some(a.id);
+                                    self.selected_clip = None;
+                                    clip_interacted = true;
+                                }
+
+                                body_resp.context_menu(|ui| {
+                                    let ml = if a.muted { "Unmute" } else { "Mute" };
+                                    if ui.button(ml).clicked() {
+                                        auto_action = Some(AutoAction::ToggleMute(a.id));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Reset flat").clicked() {
+                                        auto_action = Some(AutoAction::ResetFlat(a.id));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Delete automation clip").clicked() {
+                                        auto_action = Some(AutoAction::Delete(a.id));
+                                        ui.close_menu();
+                                    }
+                                });
+
+                                let border = if selected {
+                                    Stroke::new(1.5, LIME)
+                                } else {
+                                    Stroke::new(1., tint.gamma_multiply(0.55))
+                                };
+                                ap.rect_stroke(rect, 3., border, StrokeKind::Inside);
                             }
 
                             if !clip_interacted && let Some(hit) = clicked_bg {
@@ -1053,6 +1627,57 @@ impl Studio {
                     self.song.clips.retain(|c| c.id != id);
                     if self.selected_clip == Some(id) {
                         self.selected_clip = None;
+                    }
+                }
+            }
+        }
+        if let Some((target, initial)) = create_auto {
+            let free_track = (0..self.song.playlist_tracks.len()).find(|&t| {
+                !self.song.clips.iter().any(|c| c.track == t)
+                    && !self.song.auto_clips.iter().any(|a| a.track == t)
+            });
+            let track = free_track
+                .or_else(|| self.song.add_playlist_track())
+                .unwrap_or_else(|| self.song.playlist_tracks.len().saturating_sub(1));
+            let len_steps = (self.song.bars * STEPS).clamp(STEPS, 4 * STEPS);
+            if let Some(id) = self
+                .song
+                .add_auto_clip(target, track, 0, len_steps, initial)
+            {
+                self.selected_auto_clip = Some(id);
+                self.selected_clip = None;
+                self.status = format!("Added automation clip: {}", target.label(&self.song));
+            }
+        }
+        if let Some(action) = auto_action {
+            match action {
+                AutoAction::ToggleMute(id) => {
+                    if let Some(auto) = self.song.auto_clips.iter_mut().find(|a| a.id == id) {
+                        auto.muted = !auto.muted;
+                    }
+                }
+                AutoAction::ResetFlat(id) => {
+                    if let Some(auto) = self.song.auto_clips.iter_mut().find(|a| a.id == id) {
+                        let val = auto.points.first().map_or(0.5, |p| p.value);
+                        let end_tick = (auto.length_steps * TICKS_PER_STEP) as u32;
+                        auto.points = vec![
+                            AutoPoint {
+                                tick: 0,
+                                value: val,
+                                tension: 0.,
+                            },
+                            AutoPoint {
+                                tick: end_tick,
+                                value: val,
+                                tension: 0.,
+                            },
+                        ];
+                    }
+                }
+                AutoAction::Delete(id) => {
+                    self.song.remove_auto_clip(id);
+                    if self.selected_auto_clip == Some(id) {
+                        self.selected_auto_clip = None;
                     }
                 }
             }

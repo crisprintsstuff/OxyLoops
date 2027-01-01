@@ -16,7 +16,7 @@ fn ch_id(song: &Song, idx: usize) -> u32 {
 }
 
 #[test]
-fn v1_migration_and_v6_round_trip() {
+fn v1_migration_and_v7_round_trip() {
     let track = serde_json::json!({
         "mute": false, "solo": false, "level": 80, "tune": 0, "decay": 50,
         "steps": [90,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
@@ -24,15 +24,18 @@ fn v1_migration_and_v6_round_trip() {
     let legacy =
         serde_json::json!({"version": 1, "bpm": 130, "swing": 25, "tracks": vec![track; 6]});
     let song = Song::load(legacy.to_string().as_bytes()).unwrap();
-    assert_eq!(song.version(), 6);
+    assert_eq!(song.version(), 7);
+    assert_eq!(song.mixer_tracks.len(), 8);
+    assert_eq!(song.mixer_tracks[0].level, 80);
+    assert_eq!(song.channels[0].level, 100);
     assert_eq!(song.patterns[0].notes(ch_id(&song, 0)), [note(0)]);
     assert_eq!(Song::load(&song.save()).unwrap(), song);
     assert!(Song::load(b"{\"version\":3}").is_err());
-    assert!(Song::load(b"{\"version\":7}").is_err());
+    assert!(Song::load(b"{\"version\":8}").is_err());
 }
 
 #[test]
-fn v5_migration_and_v6_round_trip() {
+fn v5_migration_and_v7_round_trip() {
     let base = Song::default();
     let v5_channels: Vec<serde_json::Value> = base
         .channels
@@ -43,10 +46,10 @@ fn v5_migration_and_v6_round_trip() {
                 "name": c.name,
                 "color": c.color,
                 "generator": c.generator,
-                "inserts": c.inserts,
+                "inserts": effects::Chain::default(),
                 "sample": c.sample,
                 "volume": c.volume,
-                "level": c.level,
+                "level": 80,
                 "pan": c.pan,
                 "mute": c.mute,
                 "solo": c.solo,
@@ -83,7 +86,10 @@ fn v5_migration_and_v6_round_trip() {
         "next_id": 100
     });
     let migrated = Song::load(v5.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 6);
+    assert_eq!(migrated.version(), 7);
+    assert_eq!(migrated.mixer_tracks.len(), 8);
+    assert_eq!(migrated.mixer_tracks[0].level, 80);
+    assert_eq!(migrated.channels[0].level, 100);
     assert_eq!(migrated.loop_range, Some((0, 2)));
     assert_eq!(migrated.patterns[0].notes(kick_id)[0].pitch, ROOT_PITCH);
     assert_eq!(migrated.patterns[0].notes(kick_id)[0].tick, 0);
@@ -166,9 +172,12 @@ fn v2_v3_v4_migration_preserves_differing_banks_samples_volume_and_inserts() {
         "lanes": lanes,
     });
     let migrated = Song::load(v4.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 6);
+    assert_eq!(migrated.version(), 7);
     assert_eq!(migrated.patterns.len(), 2);
-    assert_eq!(migrated.channels[0].inserts.slots.len(), 1);
+    assert_eq!(migrated.mixer_tracks[0].inserts.slots.len(), 1);
+    assert_eq!(migrated.mixer_tracks[1].pan, -50);
+    assert_eq!(migrated.channels[0].level, 100);
+    assert_eq!(migrated.mixer_tracks[0].level, 80);
     assert_eq!(
         migrated.channels[1].sample.as_ref().unwrap().name,
         "hit.wav"
@@ -184,7 +193,7 @@ fn v2_v3_v4_migration_preserves_differing_banks_samples_volume_and_inserts() {
     let mut v3 = v4;
     v3["version"] = 3.into();
     let migrated_v3 = Song::load(v3.to_string().as_bytes()).unwrap();
-    assert!(migrated_v3.channels[0].inserts.slots.is_empty());
+    assert!(migrated_v3.mixer_tracks[0].inserts.slots.is_empty());
 
     let mut v2 = v3;
     v2["version"] = 2.into();
@@ -446,6 +455,7 @@ fn stereo_meter_master_and_embedded_round_trip() {
     let mut song = Song::default();
     song.channels[0].sample = Some(Sample::from_wav("tiny.wav".into(), &bytes).unwrap());
     song.channels[0].level = 100;
+    song.mixer_tracks[0].level = 100;
     let k = ch_id(&song, 0);
     song.patterns[0].notes_mut(k).push(Note {
         velocity: 100,
@@ -574,7 +584,7 @@ mod inserts {
         }])
         .process(&mut treble, 120);
         assert!(treble[1024][0].abs() < 0.25);
-        chain(&[Effect::DEFAULTS[1]]).process(&mut signal, 120);
+        chain(&[Effect::DEFAULTS[2]]).process(&mut signal, 120);
         assert!(signal[1000][0] < 0.3);
         assert_eq!(signal[1000][0], signal[1000][1] * 2.);
     }
@@ -629,7 +639,7 @@ mod inserts {
                 mid: 0,
                 high: 0,
             },
-            Effect::DEFAULTS[1],
+            Effect::DEFAULTS[2],
         ]);
         let dry = vec![[0.4; 2]; 2048];
         let mut first = dry.clone();
@@ -671,7 +681,7 @@ mod inserts {
         let kick = ch_id(&song, 0);
         song.patterns[0].notes_mut(kick).push(note(15));
         let dry = song.render(None);
-        song.channels[0].inserts = chain(&[Effect::Delay {
+        song.mixer_tracks[0].inserts = chain(&[Effect::Delay {
             time: 250,
             feedback: 0,
             mix: 100,
@@ -692,7 +702,7 @@ mod inserts {
             oxyloops_engine::stereo_wav(&wet.samples),
             oxyloops_engine::stereo_wav(&reopened.render(None))
         );
-        song.channels[0].inserts.bypass = true;
+        song.mixer_tracks[0].inserts.bypass = true;
         song.master_inserts.bypass = true;
         assert_eq!(song.render(None), dry);
     }
@@ -1341,6 +1351,579 @@ mod live {
             let audio = render_frames(&mut engine, 2048);
             assert!(audio.iter().all(|s| s.is_finite()));
         }
+    }
+
+    #[test]
+    fn v6_migration_and_v7_round_trip() {
+        assert_eq!(fader_to_gain(0), 0.);
+        assert_eq!(fader_to_gain(100), 1.);
+        assert!((fader_to_gain(125) - 10f32.powf(6. / 20.)).abs() < 1e-4);
+        assert_eq!(normalized_to_fader_gain(0.8), 1.);
+        assert!((normalized_to_fader_gain(1.0) - fader_to_gain(125)).abs() < 1e-5);
+        assert_eq!(format_db(0), "-inf");
+        assert_eq!(format_db(100), "0.0 dB");
+        assert_eq!(format_db(125), "+6.0 dB");
+
+        let base = Song::default();
+        let (sub_patch, sub_env) = synth::SynthPreset::SubBass.apply();
+        let eq_chain = effects::Chain {
+            bypass: false,
+            slots: vec![effects::Insert {
+                bypass: false,
+                effect: effects::Effect::Eq {
+                    low: 3,
+                    mid: 0,
+                    high: -2,
+                },
+            }],
+        };
+        let v6_channels: Vec<serde_json::Value> = base
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                serde_json::json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "color": c.color,
+                    "generator": if i == 6 { Generator::Synth } else { c.generator },
+                    "inserts": if i == 0 { eq_chain.clone() } else { effects::Chain::default() },
+                    "sample": c.sample,
+                    "volume": c.volume,
+                    "level": if i == 0 { 72 } else { 80 },
+                    "pan": if i == 6 { -25 } else { 0 },
+                    "mute": i == 1,
+                    "solo": false,
+                    "tune": c.tune,
+                    "decay": c.decay,
+                    "cut": if i == 2 { 1 } else { 0 },
+                    "cut_by": if i == 3 { 1 } else { 0 },
+                    "envelope": if i == 6 { sub_env } else { c.envelope },
+                    "synth": if i == 6 { sub_patch } else { c.synth },
+                })
+            })
+            .collect();
+        let syn_id = ch_id(&base, 6);
+        let v6 = serde_json::json!({
+            "version": 6,
+            "master_inserts": {"bypass": false, "slots": []},
+            "master": 95,
+            "bpm": 128,
+            "swing": 12,
+            "bars": 1,
+            "loop_range": null,
+            "channels": v6_channels,
+            "patterns": [{
+                "id": 1,
+                "name": "V6 Pat",
+                "color": 2,
+                "bars": 1,
+                "tracks": {
+                    syn_id.to_string(): [
+                        {"tick": 0, "pitch": 48, "length": 48, "velocity": 90, "pan": -20, "slide": false},
+                        {"tick": 24, "pitch": 60, "length": 24, "velocity": 80, "pan": 0, "slide": true},
+                    ]
+                }
+            }],
+            "playlist_tracks": [{"name": "Track 1", "mute": false}],
+            "clips": [{"id": 1, "pattern_id": 1, "track": 0, "start_step": 0, "length_steps": 16, "offset_steps": 0, "muted": false}],
+            "next_id": 100
+        });
+
+        let migrated = Song::load(v6.to_string().as_bytes()).unwrap();
+        assert_eq!(migrated.version(), 7);
+        assert_eq!(migrated.mixer_tracks.len(), 8);
+        assert_eq!(migrated.mixer_tracks[0].level, 72);
+        assert_eq!(migrated.mixer_tracks[0].inserts, eq_chain);
+        assert!(migrated.mixer_tracks[1].mute);
+        assert_eq!(migrated.mixer_tracks[6].pan, -25);
+        for ch in &migrated.channels {
+            assert_eq!(ch.level, 100);
+            assert_eq!(ch.pan, 0);
+            assert!(!ch.mute);
+            assert!(!ch.solo);
+        }
+        assert_eq!(migrated.channels[2].cut, 1);
+        assert_eq!(migrated.channels[3].cut_by, 1);
+        assert_eq!(migrated.channels[6].generator, Generator::Synth);
+        assert_eq!(migrated.channels[6].synth, sub_patch);
+        assert_eq!(migrated.patterns[0].notes(syn_id).len(), 2);
+        assert!(migrated.patterns[0].notes(syn_id)[1].slide);
+        assert_eq!(Song::load(&migrated.save()).unwrap(), migrated);
+    }
+
+    #[test]
+    fn routable_mixer_buses_sends_and_cycle_rejection() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let drum_bus = song.add_mixer_track(Some("Drum Bus".into())).unwrap();
+        let rev_bus = song.add_mixer_track(Some("Reverb".into())).unwrap();
+        let drum_id = song.mixer_tracks[drum_bus].id;
+        let rev_id = song.mixer_tracks[rev_bus].id;
+        let kick_trk = song.mixer_tracks[0].id;
+        let snare_trk = song.mixer_tracks[1].id;
+
+        // Route Kick and Snare exclusively into Drum Bus, then send Drum Bus -> Reverb.
+        song.mixer_tracks[0].to_master = false;
+        song.mixer_tracks[1].to_master = false;
+        song.set_send(kick_trk, drum_id, 100, false).unwrap();
+        song.set_send(snare_trk, drum_id, 100, false).unwrap();
+        song.set_send(drum_id, rev_id, 50, false).unwrap();
+        song.mixer_tracks[rev_bus].inserts.slots.push(Insert {
+            bypass: false,
+            effect: Effect::Reverb {
+                decay: 600,
+                damping: 40,
+                mix: 100,
+            },
+        });
+        let kick_id = ch_id(&song, 0);
+        let snare_id = ch_id(&song, 1);
+        song.patterns[0].tracks.insert(kick_id, vec![note(0)]);
+        song.patterns[0].tracks.insert(snare_id, vec![note(8)]);
+
+        let order = song.mixer_topological_order().unwrap();
+        let pos = |idx: usize| order.iter().position(|&x| x == idx).unwrap();
+        assert!(pos(0) < pos(drum_bus));
+        assert!(pos(1) < pos(drum_bus));
+        assert!(pos(drum_bus) < pos(rev_bus));
+
+        // Self, direct, and transitive cycles are rejected by both set_send and validate().
+        assert!(song.set_send(kick_trk, kick_trk, 50, false).is_err());
+        assert!(song.set_send(drum_id, kick_trk, 50, false).is_err());
+        assert!(song.set_send(rev_id, kick_trk, 50, false).is_err());
+        let mut cyclic = song.clone();
+        cyclic.mixer_tracks[rev_bus].sends.push(SendRoute {
+            to_track: kick_trk,
+            amount: 50,
+            sidechain: false,
+        });
+        assert!(cyclic.validate().is_err());
+
+        // Muting Drum Bus silences Kick/Snare on master since to_master is false.
+        let mut muted_bus = song.clone();
+        muted_bus.mixer_tracks[drum_bus].mute = true;
+        assert!(muted_bus.render(None).iter().all(|&x| x == 0.));
+
+        // Parity on routed DAG with reverb send bus (disable reverb for tight < 1e-4 test,
+        // or use dry gain send so warm-up lengths are identical).
+        song.mixer_tracks[rev_bus].inserts.slots.clear();
+        assert_live_offline_parity(song.clone(), "routable_mixer_dag");
+
+        // Deleting a mixer track reassigns routed channels and strips sends/auto clips.
+        song.add_auto_clip(
+            AutomationTarget::TrackLevel { track_id: rev_id },
+            1,
+            0,
+            16,
+            0.5,
+        );
+        song.channels[0].mixer_track = rev_id;
+        assert!(song.remove_mixer_track(rev_bus));
+        assert_eq!(song.channels[0].mixer_track, song.mixer_tracks[0].id);
+        assert!(song.auto_clips.is_empty());
+        assert!(
+            song.mixer_tracks[drum_bus]
+                .sends
+                .iter()
+                .all(|s| s.to_track != rev_id)
+        );
+        song.validate().unwrap();
+    }
+
+    #[test]
+    fn sidechain_compressor_ducks_target_track_in_live_and_offline() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let wav = oxyloops_engine::wav(&vec![0.6; 48000]);
+        song.channels[6].sample = Some(Sample::from_wav("bass_pad.wav".into(), &wav).unwrap());
+        let kick_id = ch_id(&song, 0);
+        let bass_id = ch_id(&song, 6);
+        song.patterns[0]
+            .tracks
+            .insert(kick_id, vec![note(0), note(8)]);
+        song.patterns[0].tracks.insert(
+            bass_id,
+            vec![Note {
+                tick: 0,
+                pitch: ROOT_PITCH,
+                length: TICKS_PER_BAR as u32,
+                velocity: 100,
+                pan: 0,
+                slide: false,
+            }],
+        );
+        let kick_trk = song.mixer_tracks[0].id;
+        let bass_trk = song.mixer_tracks[6].id;
+        song.set_send(kick_trk, bass_trk, 100, true).unwrap();
+        song.mixer_tracks[6].inserts.slots.push(Insert {
+            bypass: false,
+            effect: Effect::Compressor {
+                threshold: -36,
+                ratio: 10,
+                attack: 2,
+                release: 120,
+                makeup: 0,
+                sidechain: true,
+            },
+        });
+
+        // Solo Bass track: Kick must NOT leak to Master, yet Bass must still duck strongly.
+        song.mixer_tracks[6].solo = true;
+        let ducked = song.render(None);
+
+        let mut dry_song = song.clone();
+        dry_song.mixer_tracks[6].inserts.bypass = true;
+        let unducked = dry_song.render(None);
+
+        let energy = |buf: &[f32]| -> f32 { buf[1000 * 2..4000 * 2].iter().map(|s| s.abs()).sum() };
+        let e_duck = energy(&ducked);
+        let e_dry = energy(&unducked);
+        assert!(
+            e_duck < e_dry * 0.5,
+            "expected sidechain ducking: ducked={e_duck}, unducked={e_dry}"
+        );
+        // Kick track alone (Bass muted) must not leak via the sidechain send.
+        let mut sc_only = song.clone();
+        sc_only.channels[6].mute = true;
+        assert!(sc_only.render(None).iter().all(|&s| s == 0.));
+
+        assert_live_offline_parity(song, "sidechain_ducking_solo");
+    }
+
+    #[test]
+    fn parametric_eq_saturator_and_filter_dsp_and_live_parity() {
+        // Parametric EQ: verify steady-state sine gain at 1000 Hz matches RBJ response curve (< 0.5 dB).
+        let mut bands = effects::EqBand::DEFAULT_SEVEN;
+        bands[0].enabled = true; // 35 Hz low cut
+        bands[3].freq = 1000;
+        bands[3].gain_db = 9;
+        bands[3].q_x10 = 15;
+        let expected_db = effects::parametric_eq_response_db(&bands, 1000.);
+        let mut sine: Vec<[f32; 2]> = (0..8192)
+            .map(|i| {
+                let s = (std::f32::consts::TAU * 1000. * i as f32 / RATE as f32).sin() * 0.1;
+                [s, s]
+            })
+            .collect();
+        let eq_chain = effects::Chain {
+            bypass: false,
+            slots: vec![Insert {
+                bypass: false,
+                effect: Effect::ParametricEq { bands },
+            }],
+        };
+        eq_chain.process(&mut sine, 120);
+        let peak = sine[4096..].iter().map(|f| f[0].abs()).fold(0f32, f32::max);
+        let measured_db = 20. * (peak / 0.1).log10();
+        assert!(
+            (measured_db - expected_db).abs() < 0.5,
+            "measured={measured_db:.2} dB, expected={expected_db:.2} dB"
+        );
+
+        // Saturator: wet=0 is exact bypass; drive>0 shapes waveform harmonics.
+        let src: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                let s = (std::f32::consts::TAU * 220. * i as f32 / RATE as f32).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let mut dry_sat = src.clone();
+        effects::Chain {
+            bypass: false,
+            slots: vec![Insert {
+                bypass: false,
+                effect: Effect::Saturator {
+                    drive: 80,
+                    tone: 0,
+                    output: 0,
+                    mix: 0,
+                },
+            }],
+        }
+        .process(&mut dry_sat, 120);
+        assert_eq!(dry_sat, src);
+        let mut wet_sat = src.clone();
+        effects::Chain {
+            bypass: false,
+            slots: vec![Insert {
+                bypass: false,
+                effect: Effect::Saturator {
+                    drive: 80,
+                    tone: 25,
+                    output: 0,
+                    mix: 100,
+                },
+            }],
+        }
+        .process(&mut wet_sat, 120);
+        assert!(
+            wet_sat
+                .iter()
+                .zip(&src)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.05)
+        );
+
+        // Filter: LowPass attenuates high freq; HighPass attenuates low freq; BandPass passes center.
+        let high_sig: Vec<[f32; 2]> = (0..4096)
+            .map(|i| {
+                let s = (std::f32::consts::TAU * 8000. * i as f32 / RATE as f32).sin() * 0.4;
+                [s, s]
+            })
+            .collect();
+        let mut lp = high_sig.clone();
+        effects::Chain {
+            bypass: false,
+            slots: vec![Insert {
+                bypass: false,
+                effect: Effect::Filter {
+                    mode: synth::FilterMode::LowPass,
+                    cutoff: 400,
+                    resonance: 10,
+                    drive: 0,
+                    mix: 100,
+                },
+            }],
+        }
+        .process(&mut lp, 120);
+        assert!(lp[2048..].iter().map(|f| f[0].abs()).fold(0., f32::max) < 0.05);
+
+        let low_sig: Vec<[f32; 2]> = (0..4096)
+            .map(|i| {
+                let s = (std::f32::consts::TAU * 80. * i as f32 / RATE as f32).sin() * 0.4;
+                [s, s]
+            })
+            .collect();
+        let mut hp = low_sig.clone();
+        effects::Chain {
+            bypass: false,
+            slots: vec![Insert {
+                bypass: false,
+                effect: Effect::Filter {
+                    mode: synth::FilterMode::HighPass,
+                    cutoff: 2000,
+                    resonance: 10,
+                    drive: 0,
+                    mix: 100,
+                },
+            }],
+        }
+        .process(&mut hp, 120);
+        assert!(hp[2048..].iter().map(|f| f[0].abs()).fold(0., f32::max) < 0.05);
+
+        let mut bp = low_sig;
+        effects::Chain {
+            bypass: false,
+            slots: vec![Insert {
+                bypass: false,
+                effect: Effect::Filter {
+                    mode: synth::FilterMode::BandPass,
+                    cutoff: 80,
+                    resonance: 20,
+                    drive: 0,
+                    mix: 100,
+                },
+            }],
+        }
+        .process(&mut bp, 120);
+        assert!(bp[2048..].iter().map(|f| f[0].abs()).fold(0., f32::max) > 0.15);
+
+        // Full song parity with Parametric EQ + Saturator + Filter inserts.
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let kick = ch_id(&song, 0);
+        song.patterns[0].tracks.insert(kick, vec![note(0), note(8)]);
+        song.mixer_tracks[0].inserts.slots = vec![
+            Insert {
+                bypass: false,
+                effect: Effect::ParametricEq { bands },
+            },
+            Insert {
+                bypass: false,
+                effect: Effect::Saturator {
+                    drive: 45,
+                    tone: -20,
+                    output: -1,
+                    mix: 75,
+                },
+            },
+            Insert {
+                bypass: false,
+                effect: Effect::Filter {
+                    mode: synth::FilterMode::LowPass,
+                    cutoff: 2800,
+                    resonance: 30,
+                    drive: 15,
+                    mix: 85,
+                },
+            },
+        ];
+        assert_live_offline_parity(song, "peq_sat_filter");
+    }
+
+    #[test]
+    fn universal_automation_clips_modulate_mixer_synth_and_inserts_with_parity() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let synth_idx = song.add_channel(Generator::Synth).unwrap();
+        let syn_ch = ch_id(&song, synth_idx);
+        let syn_trk = song.channels[synth_idx].mixer_track;
+        let syn_trk_idx = song.mixer_track_index(syn_trk).unwrap();
+        let aux_idx = song.add_mixer_track(Some("Aux".into())).unwrap();
+        let aux_id = song.mixer_tracks[aux_idx].id;
+
+        song.patterns[0].tracks.insert(
+            syn_ch,
+            vec![Note {
+                tick: 0,
+                pitch: 48,
+                length: TICKS_PER_BAR as u32,
+                velocity: 95,
+                pan: 0,
+                slide: false,
+            }],
+        );
+        song.set_send(syn_trk, aux_id, 50, false).unwrap();
+        song.mixer_tracks[syn_trk_idx].inserts.slots = vec![
+            Insert {
+                bypass: false,
+                effect: Effect::Filter {
+                    mode: synth::FilterMode::LowPass,
+                    cutoff: 2000,
+                    resonance: 25,
+                    drive: 0,
+                    mix: 100,
+                },
+            },
+            Insert {
+                bypass: false,
+                effect: Effect::ParametricEq {
+                    bands: effects::EqBand::DEFAULT_SEVEN,
+                },
+            },
+        ];
+
+        // Tension curve checks (+0.5 bends convex below linear, -0.5 concave above linear).
+        let a_id = song
+            .add_auto_clip(
+                AutomationTarget::TrackLevel { track_id: syn_trk },
+                1,
+                0,
+                16,
+                0.2,
+            )
+            .unwrap();
+        let clip = song.auto_clips.iter_mut().find(|c| c.id == a_id).unwrap();
+        clip.points[0].value = 0.2;
+        clip.points[0].tension = 0.5;
+        clip.points[1].value = 0.9;
+        let mid_pos = clip.eval_at_tick(96.).unwrap();
+        clip.points[0].tension = -0.5;
+        let mid_neg = clip.eval_at_tick(96.).unwrap();
+        assert!(mid_pos < 0.55 && mid_neg > 0.55);
+        clip.muted = true;
+        assert_eq!(clip.eval_at_tick(96.), None);
+        clip.muted = false;
+        clip.points[0].tension = 0.5;
+
+        // Invalid breakpoint rejected by validate().
+        let mut bad = song.clone();
+        bad.auto_clips[0].points[0].value = 1.5;
+        assert!(bad.validate().is_err());
+
+        // Add pan, send, synth cutoff, insert Filter cutoff, insert PEQ gain, and master clips.
+        song.add_auto_clip(
+            AutomationTarget::TrackPan { track_id: syn_trk },
+            2,
+            0,
+            16,
+            0.1,
+        )
+        .and_then(|id| song.auto_clips.iter_mut().find(|c| c.id == id))
+        .unwrap()
+        .points[1]
+            .value = 0.9;
+        song.add_auto_clip(
+            AutomationTarget::TrackSend {
+                track_id: syn_trk,
+                to_track: aux_id,
+            },
+            3,
+            0,
+            16,
+            0.0,
+        )
+        .and_then(|id| song.auto_clips.iter_mut().find(|c| c.id == id))
+        .unwrap()
+        .points[1]
+            .value = 0.8;
+        song.add_auto_clip(
+            AutomationTarget::SynthCutoff { channel_id: syn_ch },
+            4,
+            0,
+            16,
+            0.15,
+        )
+        .and_then(|id| song.auto_clips.iter_mut().find(|c| c.id == id))
+        .unwrap()
+        .points[1]
+            .value = 0.95;
+        song.add_auto_clip(
+            AutomationTarget::InsertParam {
+                track_id: syn_trk,
+                slot: 0,
+                param: 0,
+            },
+            5,
+            0,
+            16,
+            0.2,
+        )
+        .and_then(|id| song.auto_clips.iter_mut().find(|c| c.id == id))
+        .unwrap()
+        .points[1]
+            .value = 0.95;
+        song.add_auto_clip(
+            AutomationTarget::InsertParam {
+                track_id: syn_trk,
+                slot: 1,
+                param: 3,
+            },
+            6,
+            0,
+            16,
+            0.35,
+        )
+        .and_then(|id| song.auto_clips.iter_mut().find(|c| c.id == id))
+        .unwrap()
+        .points[1]
+            .value = 0.75;
+        song.add_auto_clip(AutomationTarget::MasterLevel, 7, 0, 16, 0.75)
+            .and_then(|id| song.auto_clips.iter_mut().find(|c| c.id == id))
+            .unwrap()
+            .points[1]
+            .value = 0.85;
+
+        let modulated = song.render(None);
+        let mut unmod = song.clone();
+        for c in &mut unmod.auto_clips {
+            c.muted = true;
+        }
+        assert_ne!(modulated, unmod.render(None));
+
+        assert_live_offline_parity(song, "universal_automation_clips");
     }
 }
 

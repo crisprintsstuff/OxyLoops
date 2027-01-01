@@ -76,3 +76,18 @@ Keep Piano Roll note edits routed through the overlap-safe `Song` helpers
 (`place_note`, `move_notes_from`, `resize_note_*`, `toggle_notes_slide`,
 `delete_notes`, `duplicate_notes`), and keep Piano Roll snap, zoom, ghost,
 lane and selection state strictly session-only (outside project JSON).
+
+## Routable mixer, EQ and automation (v7)
+
+Read RFC 0008 before changing `mixer_tracks`, sends, `auto_clips`,
+`crates/song/src/effects.rs`, or `crates/desktop/src/ui/{mixer,rack,playlist}.rs`.
+Preserve lossless v1–v6 migration into version 7 JSON (`mixer_tracks` own
+inserts, level, pan, mute, solo, `to_master`, and acyclic `sends`; `channels`
+default to `level: 100` and route via `mixer_track`). Keep `LiveEngine`
+topological routing and automation flags precomputed in `RoutingTable` off the
+audio thread, keep `track_bufs` / `sc_bufs` pre-allocated with zero callback
+allocations or drops, keep sidechain sends active when `!trk.mute && trk.level > 0`
+even while another track is soloed, and keep automation quantized to `BLOCK = 256`
+frames for live-to-offline parity (`< 1e-4`). Benchmark `render_timing` dry,
+`--effects`, `--synth` and `--mixer`. Keep `selected_auto_clip`, `auto_drag` and
+`eq_band` strictly session-only (outside project JSON).

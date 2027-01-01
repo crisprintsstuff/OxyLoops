@@ -59,12 +59,13 @@ has been exercised so far.
    matching zoom and scroll. Drag near a bar boundary to set a percentage of
    the channel level. The line interpolates between points.
 5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save as** creates a new
-   version 6 JSON file (`192` ticks/bar, MIDI `0..=127`, per-note pan/slide,
-   choke groups, DAHDSR envelopes and 3-Osc Synth patches). **Open** reads v1
-   browser and v2–v5 desktop files. The browser only reads version 1. Use a
-   fresh filename for each save or export. There is no autosave. **Export song
-   WAV** renders all active bars as 48 kHz 16-bit stereo, even while auditioning
-   a pattern.
+   version 7 JSON file (routable `mixer_tracks`, sends/sidechain, dB faders,
+   7-band parametric EQ, universal `auto_clips`, `192` ticks/bar, MIDI
+   `0..=127`, per-note pan/slide, choke groups, DAHDSR envelopes and 3-Osc
+   Synth patches). **Open** reads v1 browser and v2–v6 desktop files. The
+   browser only reads version 1. Use a fresh filename for each save or export.
+   There is no autosave. **Export song WAV** renders all active bars as 48 kHz
+   16-bit stereo, even while auditioning a pattern.
 
 ## Sample library
 
@@ -133,40 +134,45 @@ open **Instrument**.
 - Starter presets: **Init Saw**, **Sub Bass**, **Warm Pad** and **Pluck Lead**.
   Click **Audition C4** to hear the patch live.
 
-**Before sharing a project**, remember that version 6 embeds the entire
+**Before sharing a project**, remember that version 7 embeds the entire
 recording, including audio outside the trimmed region. You can move the
 original WAV after saving. Projects are limited to 48 MiB.
 
 ## Mixer
 
-Drag the colored faders or type percentages. Double-click a fader to reset it.
-Level, pan, mute and solo are shared with **Arrange**. The channel strips
-scroll horizontally when a project grows beyond eight channels while **Master**
-remains pinned on the right. The master fader adjusts final playback and export
-after the mix's soft limiter. Stereo meters show post-fader peaks during
-playback and live key playing.
+Route channels to decoupled mixer tracks (`1–32`) using the **`T#`** selector
+in the Channel Rack, or click **`+ Bus`** in **Mixer** to add submix and FX
+send buses. Drag faders (`0..=125%`, linear to `0.0 dB` and `+0.24 dB/step`
+up to `+6.0 dB`) or double-click to reset (`100%` Master/Bus, `80%` channel
+track). Toggle **M** (mute), **S** (solo) and **Mst** (route to Master), add
+acyclic **Sends** in the right-hand **Track & Sends** panel, and toggle **SC**
+on a send to drive a target **Compressor**'s sidechain input (even when another
+track is soloed). **Master** stays pinned on the right with a soft limiter.
 
 ### Insert effects
 
-Select any channel heading, including **Master**, then click an effect to
-append it. Each chain holds up to eight inserts. Audio passes through the list
-from top to bottom. Select a row to edit its parameters. Use **Up** and
-**Down** to reorder, uncheck a row to bypass one insert, or use **Bypass all**
-to compare the chain with the dry signal. **Reset** restores the selected
-effect's defaults. **×** removes it. Changes can be undone.
+Select any mixer track header (including **Master**) or launch with `--mixer`
+to open the insert rack. Each chain holds up to eight inserts ordered top to
+bottom. Use **Up** / **Down** to reorder, uncheck to bypass one slot, **Bypass**
+/ **Bypass all** to compare dry, **Reset** to restore defaults, or **×** to remove.
 
 | Effect | Controls |
 | --- | --- |
-| EQ | Boost or cut low, mid and high bands by up to 18 dB. Crossovers are 220 Hz and 3.2 kHz. |
-| Compressor | Linked stereo peak detection with threshold, ratio, attack, release and makeup gain. |
+| 3-Band EQ | Boost or cut low, mid and high bands by up to 18 dB. Crossovers are 220 Hz and 3.2 kHz. |
+| Parametric EQ | Interactive 7-band RBJ biquad plot (`20 Hz–20 kHz`, `-18..+18 dB`, `Q 0.5–10.0`) with LowCut, LowShelf, Peak, HighShelf and HighCut. |
+| Compressor | Linked stereo peak detection (with optional **Sidechain input**), threshold, ratio, attack, release and makeup gain. |
+| Saturator | Soft `tanh` drive, 1.2 kHz tilt tone, output trim (`-12..+12 dB`) and wet mix. |
+| Filter | Linear trapezoidal 2-pole SVF (`Off`, `Low-pass`, `Band-pass`, `High-pass`) with cutoff, resonance, pre-drive and wet mix. |
 | Reverb | Set decay time, high-frequency damping and wet percentage. |
 | Delay | Set the time in sixteenth notes at project tempo or turn off sync for milliseconds. Adjust feedback and wet percentage. |
 
-Channel inserts precede level, automation and pan. Master inserts process the
-combined signal before the limiter and master fader. Song and pattern playback
-use the same processing as WAV export. Echoes and reverb wrap across the loop
-boundary, so exporting a song preserves its exact bar count. Version 5 stores
-insert order, settings and bypass state. Earlier projects migrate cleanly.
+Track inserts precede fader, pan, meters and sends. Master inserts process the
+combined signal before the limiter and master fader. In **Arrangement**, click
+**`+ Auto`** to create tension-curved automation clips modulating any channel
+volume/pan, synth cutoff/resonance, mixer track volume/pan/send, active insert
+parameter, or master volume. Double-click an automation clip to add breakpoints,
+drag nodes to shape curves, right-click nodes to remove, drag the header to move,
+and drag the right edge to scale proportionally.
 
 This prototype processes live playback and edits in 256-frame blocks at
 48 kHz directly inside a wait-free audio callback, preserving active effect
@@ -226,4 +232,5 @@ no network requests. Only the source is tracked.
 See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arranger.md), [sampler and mixer](docs/rfcs/0003-sampler-mixer.md),
 [library and effects](docs/rfcs/0004-library-effects.md), [real-time engine](docs/rfcs/0005-realtime-engine.md),
 [dynamic rack and playlist](docs/rfcs/0006-dynamic-rack-playlist.md),
-[instruments and v6 projects](docs/rfcs/0007-piano-roll-sampler-synth.md) and [contribution guide](CONTRIBUTING.md).
+[instruments and v6 projects](docs/rfcs/0007-piano-roll-sampler-synth.md),
+[routable mixer, EQ and automation](docs/rfcs/0008-routable-mixer-eq-automation.md) and [contribution guide](CONTRIBUTING.md).
