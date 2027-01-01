@@ -3,9 +3,9 @@ mod library;
 mod ui;
 use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
-use oxyloops_song::{MAX_CHANNELS, Sample, Song, ZERO_LEVELS};
+use oxyloops_song::{MAX_CHANNELS, NoteKey, Sample, Song, TICKS_PER_STEP, ZERO_LEVELS};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -113,6 +113,17 @@ struct Studio {
     selected_clip: Option<u32>,
     clip_drag: Option<ui::ClipDrag>,
     ruler_drag_bar: Option<usize>,
+    pr_snap: u32,
+    pr_zoom_x: f32,
+    pr_row_h: f32,
+    pr_scroll: egui::Vec2,
+    pr_last_channel: Option<u32>,
+    pr_note_ticks: u32,
+    pr_slide_draw: bool,
+    pr_ghosts: bool,
+    pr_lane: ui::NoteLane,
+    selected_notes: BTreeSet<NoteKey>,
+    pr_drag: Option<ui::PrDrag>,
     browser_open: bool,
     pattern_mode: bool,
     editor_mode: EditorMode,
@@ -163,6 +174,17 @@ impl Studio {
             selected_clip: None,
             clip_drag: None,
             ruler_drag_bar: None,
+            pr_snap: TICKS_PER_STEP as u32,
+            pr_zoom_x: 512.,
+            pr_row_h: 16.,
+            pr_scroll: egui::Vec2::ZERO,
+            pr_last_channel: None,
+            pr_note_ticks: 24,
+            pr_slide_draw: false,
+            pr_ghosts: true,
+            pr_lane: ui::NoteLane::Velocity,
+            selected_notes: BTreeSet::new(),
+            pr_drag: None,
             browser_open: false,
             pattern_mode: false,
             editor_mode: EditorMode::Step,
@@ -195,6 +217,8 @@ impl Studio {
             *bus = (*bus).min(max_ch);
         }
         self.playlist_zoom = self.playlist_zoom.clamp(48., 320.);
+        self.pr_zoom_x = self.pr_zoom_x.clamp(192., 1536.);
+        self.pr_row_h = self.pr_row_h.clamp(10., 28.);
         if self
             .selected_clip
             .is_some_and(|id| !self.song.clips.iter().any(|c| c.id == id))
@@ -202,7 +226,22 @@ impl Studio {
             self.selected_clip = None;
         }
         let pat_steps = self.song.patterns[self.pattern].steps() as u16;
+        let pat_ticks = self.song.patterns[self.pattern].ticks() as u32;
         self.length = self.length.clamp(1, pat_steps.max(1));
+        self.pr_note_ticks = self.pr_note_ticks.clamp(1, pat_ticks.max(1));
+        let pat_id = self.song.patterns[self.pattern].id;
+        let ch_id = self.song.channels[self.channel].id;
+        if let Some(drag) = &self.pr_drag
+            && (drag.pattern_id != pat_id || drag.channel_id != ch_id)
+        {
+            self.pr_drag = None;
+        }
+        let live_keys: BTreeSet<NoteKey> = self.song.patterns[self.pattern]
+            .notes(ch_id)
+            .iter()
+            .map(|n| n.key())
+            .collect();
+        self.selected_notes.retain(|k| live_keys.contains(k));
     }
     fn refresh(&self) {
         self.audio
@@ -253,6 +292,9 @@ impl Studio {
                 self.selected_clip = None;
                 self.clip_drag = None;
                 self.ruler_drag_bar = None;
+                self.selected_notes.clear();
+                self.pr_drag = None;
+                self.pr_last_channel = None;
                 self.pattern_mode = false;
                 self.bus = Some(0);
                 self.clamp_selection();
@@ -403,6 +445,7 @@ fn main() -> eframe::Result<()> {
     let mut browser_open = false;
     let mut audio_modal = false;
     let mut synth_mode = false;
+    let mut pianoroll_lane: Option<ui::NoteLane> = None;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
         if arg == "--library" {
@@ -423,6 +466,14 @@ fn main() -> eframe::Result<()> {
         } else if arg == "--synth" {
             synth_mode = true;
             view = View::Sampler;
+        } else if arg == "--pianoroll" {
+            view = View::Arrange;
+            if args.peek().is_some_and(|next| next == "pan") {
+                args.next();
+                pianoroll_lane = Some(ui::NoteLane::Pan);
+            } else {
+                pianoroll_lane = Some(ui::NoteLane::Velocity);
+            }
         } else if arg == "--audio" {
             audio_modal = true
         } else if arg == "--screenshot" {
@@ -449,6 +500,19 @@ fn main() -> eframe::Result<()> {
             studio.view = view;
             studio.browser_open = browser_open;
             studio.audio_modal = audio_modal;
+            if let Some(lane) = pianoroll_lane {
+                studio.editor_mode = EditorMode::PianoRoll;
+                studio.focus = true;
+                studio.pr_lane = lane;
+                if let Some(idx) = studio
+                    .song
+                    .channels
+                    .iter()
+                    .position(|c| c.generator == oxyloops_song::Generator::Synth)
+                {
+                    studio.channel = idx;
+                }
+            }
             if synth_mode {
                 let target = studio
                     .song

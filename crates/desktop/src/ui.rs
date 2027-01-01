@@ -1,6 +1,7 @@
 use super::{EditorMode, Studio, View};
 mod browser;
 mod mixer;
+mod pianoroll;
 mod playlist;
 mod rack;
 mod sampler;
@@ -13,6 +14,7 @@ use oxyloops_song::{
     Generator, MAX_CHANNELS, MAX_PATTERN_BARS, MAX_PATTERNS, MAX_PITCH, MAX_SONG_BARS, ROOT_PITCH,
     TICKS_PER_STEP,
 };
+pub(crate) use pianoroll::{NoteLane, PrDrag};
 pub(crate) use playlist::ClipDrag;
 use std::time::Duration;
 
@@ -250,13 +252,94 @@ impl Studio {
                         self.browser_open = !self.browser_open;
                     }
                 }
+                if self.view == View::Arrange && self.editor_mode == EditorMode::PianoRoll {
+                    let pat_idx = self.pattern;
+                    let ch_id = self.song.channels[self.channel].id;
+                    if i.consume_key(Modifiers::COMMAND, Key::A) {
+                        self.selected_notes = self.song.patterns[pat_idx]
+                            .notes(ch_id)
+                            .iter()
+                            .map(|n| n.key())
+                            .collect();
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        self.selected_notes.clear();
+                    }
+                    if !self.selected_notes.is_empty() {
+                        let keys: Vec<oxyloops_song::NoteKey> =
+                            self.selected_notes.iter().copied().collect();
+                        let base = self.song.patterns[pat_idx].notes(ch_id).to_vec();
+                        if i.consume_key(Modifiers::SHIFT, Key::ArrowUp) {
+                            self.selected_notes = self
+                                .song
+                                .move_notes_from(pat_idx, ch_id, &base, &keys, 0, 12, false)
+                                .into_iter()
+                                .collect();
+                        } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                            self.selected_notes = self
+                                .song
+                                .move_notes_from(pat_idx, ch_id, &base, &keys, 0, 1, false)
+                                .into_iter()
+                                .collect();
+                        } else if i.consume_key(Modifiers::SHIFT, Key::ArrowDown) {
+                            self.selected_notes = self
+                                .song
+                                .move_notes_from(pat_idx, ch_id, &base, &keys, 0, -12, false)
+                                .into_iter()
+                                .collect();
+                        } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                            self.selected_notes = self
+                                .song
+                                .move_notes_from(pat_idx, ch_id, &base, &keys, 0, -1, false)
+                                .into_iter()
+                                .collect();
+                        } else if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                            self.selected_notes = self
+                                .song
+                                .move_notes_from(
+                                    pat_idx,
+                                    ch_id,
+                                    &base,
+                                    &keys,
+                                    -i64::from(self.pr_snap.max(1)),
+                                    0,
+                                    false,
+                                )
+                                .into_iter()
+                                .collect();
+                        } else if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                            self.selected_notes = self
+                                .song
+                                .move_notes_from(
+                                    pat_idx,
+                                    ch_id,
+                                    &base,
+                                    &keys,
+                                    i64::from(self.pr_snap.max(1)),
+                                    0,
+                                    false,
+                                )
+                                .into_iter()
+                                .collect();
+                        }
+                    }
+                }
                 if self.view == View::Arrange
-                    && let Some(clip_id) = self.selected_clip
                     && (i.consume_key(Modifiers::NONE, Key::Delete)
                         || i.consume_key(Modifiers::NONE, Key::Backspace))
                 {
-                    self.song.clips.retain(|c| c.id != clip_id);
-                    self.selected_clip = None;
+                    if self.editor_mode == EditorMode::PianoRoll && !self.selected_notes.is_empty()
+                    {
+                        let pat_idx = self.pattern;
+                        let ch_id = self.song.channels[self.channel].id;
+                        let keys: Vec<oxyloops_song::NoteKey> =
+                            self.selected_notes.iter().copied().collect();
+                        self.song.delete_notes(pat_idx, ch_id, &keys);
+                        self.selected_notes.clear();
+                    } else if let Some(clip_id) = self.selected_clip {
+                        self.song.clips.retain(|c| c.id != clip_id);
+                        self.selected_clip = None;
+                    }
                 }
                 if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
                     history = Some(true)
@@ -381,6 +464,7 @@ impl Studio {
                 else{ui.colored_label(LIME,"Stereo");}
                 ui.separator();
                 let hint=match self.view{
+                    View::Arrange if self.editor_mode == EditorMode::PianoRoll => "Click to add   •   Right-click del   •   Double-click slide   •   Drag edges resize   •   Drag empty box-select   •   Arrows move   •   Ctrl/Cmd+A",
                     View::Arrange=>"Click lane to add   •   Drag to move (Shift-drag copies)   •   Drag edges to trim/tile   •   Right-click clip   •   Drag ruler for loop   •   F8 Browser",
                     View::Sampler=>"Choke groups, DAHDSR envelopes, 3-Osc Synth, or drop a WAV onto the selected channel.",
                     View::Mixer=>"Select a channel header for inserts. Double-click a fader to reset it.",
@@ -607,7 +691,6 @@ impl Studio {
         });
 
         // Row 2: Selected channel controls + Add / Clone / Move / Delete channel.
-        let pat_steps = self.song.patterns[self.pattern].steps() as u16;
         let mut add_gen = None;
         let mut clone_ch = false;
         let mut move_ch = None;
@@ -637,10 +720,6 @@ impl Studio {
             }
             ui.label("Vel");
             number(ui, &mut self.velocity, 1..=100);
-            if self.editor_mode == EditorMode::PianoRoll {
-                ui.label("Len");
-                number(ui, &mut self.length, 1..=pat_steps);
-            }
             ui.separator();
             ui.menu_button("+ Channel", |ui| {
                 for generator in Generator::ALL {
@@ -939,187 +1018,6 @@ impl Studio {
                     for bar in 1..self.song.patterns[pat_idx].bars {
                         ui.painter().vline(
                             gr.left() + (bar * STEPS) as f32 * step_w - 2.,
-                            gr.y_range(),
-                            Stroke::new(1.5, C::from_gray(90)),
-                        );
-                    }
-                    if let Some(s) = play_step {
-                        ui.painter().vline(
-                            gr.left() + s * step_w,
-                            gr.y_range(),
-                            Stroke::new(1.5, LIME),
-                        );
-                    }
-                });
-        });
-    }
-
-    fn piano_roll(&mut self, ui: &mut Ui, pat_idx: usize, play_step: Option<f32>) {
-        let total_steps = self.song.patterns[pat_idx].steps();
-        let ch_idx = self.channel;
-        let ch_id = self.song.channels[ch_idx].id;
-        let color = COLORS[self.song.channels[ch_idx].color % 8];
-        let base_pitch = self.song.channels[ch_idx].default_pitch();
-        let rows = 24u8;
-        let row_h = 16.;
-        let vel_h = 56.;
-        let key_w = 68.;
-        let step_w = ((ui.available_width() - key_w - 14.) / 16.).max(32.);
-        let grid_w = step_w * total_steps as f32;
-        let step_ticks = TICKS_PER_STEP as u32;
-
-        ui.horizontal_top(|ui| {
-            let (kr, _) = ui.allocate_exact_size(
-                vec2(key_w, 22. + row_h * rows as f32 + vel_h + 6.),
-                Sense::hover(),
-            );
-            let karea = |x: f32, y: f32, width: f32, height: f32| {
-                Rect::from_min_size(kr.min + vec2(x, y), vec2(width, height))
-            };
-            for row in 0..rows {
-                let pitch = base_pitch.saturating_add(rows - 1 - row).min(MAX_PITCH);
-                let y = 22. + row_h * f32::from(row);
-                let key = karea(0., y, key_w - 6., row_h - 1.);
-                let idx = (pitch % 12) as usize;
-                let sharp = [1, 3, 6, 8, 10].contains(&idx);
-                let held = self
-                    .held_keys
-                    .values()
-                    .any(|&(l, p)| l == ch_idx && p == pitch);
-                let name = [
-                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-                ][idx];
-                let fill = if held {
-                    color
-                } else if sharp {
-                    BG
-                } else {
-                    DIM
-                };
-                ui.painter().rect_filled(key, 2., fill);
-                label(
-                    ui,
-                    key,
-                    format!("{name}{}", (i32::from(pitch) / 12) - 1),
-                    if held {
-                        BG
-                    } else if sharp {
-                        DIM
-                    } else {
-                        BG
-                    },
-                    11.,
-                );
-                if ui
-                    .interact(key, ui.id().with(("pkey", row)), Sense::click())
-                    .clicked()
-                {
-                    self.audio.audition_live(ch_idx, pitch, self.velocity);
-                }
-            }
-            label(
-                ui,
-                karea(0., 22. + row_h * rows as f32 + 6., key_w - 6., vel_h),
-                "Velocity",
-                DIM,
-                12.,
-            );
-
-            ScrollArea::horizontal()
-                .id_salt("pr_scroll")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let (gr, _) = ui.allocate_exact_size(
-                        vec2(grid_w, 22. + row_h * rows as f32 + vel_h + 6.),
-                        Sense::hover(),
-                    );
-                    let garea = |x: f32, y: f32, width: f32, height: f32| {
-                        Rect::from_min_size(gr.min + vec2(x, y), vec2(width, height))
-                    };
-                    for step in 0..total_steps {
-                        let text = if step % STEPS == 0 {
-                            format!("{}.1", step / STEPS + 1)
-                        } else {
-                            format!("{}", step % STEPS + 1)
-                        };
-                        label(
-                            ui,
-                            garea(step as f32 * step_w, 0., step_w, 20.),
-                            text,
-                            if step % 4 == 0 { TEXT } else { DIM },
-                            11.,
-                        );
-                    }
-                    for row in 0..rows {
-                        let pitch = base_pitch.saturating_add(rows - 1 - row).min(MAX_PITCH);
-                        let idx = (pitch % 12) as usize;
-                        let sharp = [1, 3, 6, 8, 10].contains(&idx);
-                        let y = 22. + row_h * f32::from(row);
-                        for step in 0..total_steps {
-                            let step_tick = (step * TICKS_PER_STEP) as u32;
-                            let cell = garea(step as f32 * step_w, y, step_w - 1., row_h - 1.);
-                            let active = self.song.patterns[pat_idx]
-                                .notes(ch_id)
-                                .iter()
-                                .any(|n| n.covers(step_tick, pitch));
-                            let bg = if active {
-                                color
-                            } else if sharp {
-                                C::from_rgb(34, 36, 44)
-                            } else if (step / 4) % 2 == 0 {
-                                GRID
-                            } else {
-                                C::from_rgb(57, 60, 74)
-                            };
-                            if tile(ui, cell, ("pn", step, row), bg).clicked() {
-                                self.toggle_note(step as u16, pitch, self.length);
-                                if !active {
-                                    self.audio.audition_live(ch_idx, pitch, self.velocity);
-                                }
-                            }
-                        }
-                    }
-                    let vel_y = 22. + row_h * rows as f32 + 6.;
-                    for step in 0..total_steps {
-                        let step_tick = (step * TICKS_PER_STEP) as u32;
-                        let rect = garea(step as f32 * step_w, vel_y, step_w - 4., vel_h);
-                        let resp = ui.interact(
-                            rect,
-                            ui.id().with(("pvel", step)),
-                            Sense::click_and_drag(),
-                        );
-                        if (resp.clicked() || resp.dragged())
-                            && let Some(pos) = resp.interact_pointer_pos()
-                        {
-                            let value = ((rect.bottom() - pos.y) / rect.height() * 100.)
-                                .round()
-                                .clamp(1., 100.) as u8;
-                            for n in self.song.patterns[pat_idx]
-                                .notes_mut(ch_id)
-                                .iter_mut()
-                                .filter(|n| (step_tick..step_tick + step_ticks).contains(&n.tick))
-                            {
-                                n.velocity = value;
-                            }
-                        }
-                        ui.painter().rect_filled(rect, 3., BG);
-                        if let Some(v) = self.song.patterns[pat_idx]
-                            .notes(ch_id)
-                            .iter()
-                            .filter(|n| (step_tick..step_tick + step_ticks).contains(&n.tick))
-                            .map(|n| n.velocity)
-                            .max()
-                        {
-                            ui.painter().rect_filled(
-                                rect.with_min_y(rect.bottom() - rect.height() * v as f32 / 100.),
-                                3.,
-                                color.gamma_multiply(0.8),
-                            );
-                        }
-                    }
-                    for bar in 1..self.song.patterns[pat_idx].bars {
-                        ui.painter().vline(
-                            gr.left() + (bar * STEPS) as f32 * step_w - 1.,
                             gr.y_range(),
                             Stroke::new(1.5, C::from_gray(90)),
                         );
@@ -1476,5 +1374,128 @@ mod tests {
         let loaded = oxyloops_song::Song::load(&bytes).unwrap();
         assert_eq!(loaded, app.song);
         assert_eq!(loaded.version(), 6);
+    }
+
+    #[test]
+    fn piano_roll_128_zoom_triplets_ghosts_slides_multiselect_and_lanes() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = Studio::new(Default::default(), Some("unused.png".into()));
+        let synth_idx = app.song.add_channel(Generator::Synth).unwrap();
+        let synth_id = app.song.channels[synth_idx].id;
+        let bass_id = app.song.channels[6].id;
+
+        // Add ghost notes on Bass and triplet + slide notes on Synth across wide MIDI range.
+        app.song.place_note(
+            0,
+            bass_id,
+            oxyloops_song::Note {
+                tick: 0,
+                pitch: 36,
+                length: 48,
+                velocity: 88,
+                pan: 0,
+                slide: false,
+            },
+        );
+        app.song.place_note(
+            0,
+            synth_id,
+            oxyloops_song::Note {
+                tick: 0,
+                pitch: 60,
+                length: 16,
+                velocity: 92,
+                pan: -60,
+                slide: false,
+            },
+        );
+        app.song.place_note(
+            0,
+            synth_id,
+            oxyloops_song::Note {
+                tick: 16,
+                pitch: 64,
+                length: 16,
+                velocity: 78,
+                pan: 60,
+                slide: false,
+            },
+        );
+        app.song.place_note(
+            0,
+            synth_id,
+            oxyloops_song::Note {
+                tick: 32,
+                pitch: 72,
+                length: 32,
+                velocity: 90,
+                pan: 0,
+                slide: true,
+            },
+        );
+        let original = app.song.clone();
+
+        app.channel = synth_idx;
+        app.editor_mode = EditorMode::PianoRoll;
+        app.pr_snap = 16; // 1/8T triplet snap
+        app.pr_ghosts = true;
+        app.pr_lane = NoteLane::Velocity;
+        app.focus = false;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // Render focused view on Pan lane with 1/16T snap.
+        app.pr_snap = 8;
+        app.pr_lane = NoteLane::Pan;
+        app.focus = true;
+        run_ui(&ctx, &mut app, vec![]);
+
+        let key = |k, modifiers| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Ctrl/Cmd+A selects all 3 Synth notes.
+        run_ui(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert_eq!(app.selected_notes.len(), 3);
+
+        // Record undo point, transpose +1 semitone, then +12 octave.
+        app.history.record(original.clone(), false);
+        run_ui(&ctx, &mut app, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        run_ui(&ctx, &mut app, vec![key(Key::ArrowUp, Modifiers::SHIFT)]);
+        assert_eq!(app.song.patterns[0].notes(synth_id)[0].pitch, 73);
+        app.song.validate().unwrap();
+
+        // Nudge right by active snap (8 ticks).
+        run_ui(&ctx, &mut app, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        assert_eq!(app.song.patterns[0].notes(synth_id)[0].tick, 8);
+        app.song.validate().unwrap();
+
+        // Escape clears selection; Delete afterwards does not remove notes.
+        run_ui(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.selected_notes.is_empty());
+        run_ui(&ctx, &mut app, vec![key(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(app.song.patterns[0].notes(synth_id).len(), 3);
+
+        // Select all and Delete removes all Synth notes.
+        run_ui(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        run_ui(&ctx, &mut app, vec![key(Key::Delete, Modifiers::NONE)]);
+        assert!(app.song.patterns[0].notes(synth_id).is_empty());
+        app.song.validate().unwrap();
+
+        // Undo restores the original song cleanly.
+        app.history.move_edit(&mut app.song, false);
+        assert_eq!(app.song, original);
+
+        // Session-only Piano Roll UI state never leaks into saved v6 JSON.
+        let saved = String::from_utf8(app.song.save()).unwrap();
+        assert!(!saved.contains("pr_snap"));
+        assert!(!saved.contains("pr_zoom_x"));
+        assert!(!saved.contains("pr_ghosts"));
+        assert!(!saved.contains("pr_lane"));
+        assert!(!saved.contains("selected_notes"));
     }
 }

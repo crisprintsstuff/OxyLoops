@@ -72,3 +72,7 @@ audible non-slide triggers, keep DAHDSR and 3-Osc Synth voice DSP shared via
 `build_voice_kind` / `step_voice` between `LiveEngine` and
 `render_channel_offline` for parity, and keep the CPAL callback
 allocation-free. Benchmark `render_timing` dry, `--effects` and `--synth`.
+Keep Piano Roll note edits routed through the overlap-safe `Song` helpers
+(`place_note`, `move_notes_from`, `resize_note_*`, `toggle_notes_slide`,
+`delete_notes`, `duplicate_notes`), and keep Piano Roll snap, zoom, ghost,
+lane and selection state strictly session-only (outside project JSON).
