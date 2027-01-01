@@ -3,7 +3,7 @@ mod library;
 mod ui;
 use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
-use oxyloops_song::{MAX_CHANNELS, MAX_SONG_BARS, Sample, Song, ZERO_LEVELS};
+use oxyloops_song::{MAX_CHANNELS, Sample, Song, ZERO_LEVELS};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -12,7 +12,7 @@ use std::{
 };
 
 const LIMIT: u64 = 48 * 1024 * 1024;
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum View {
     #[default]
     Arrange,
@@ -108,7 +108,12 @@ struct Studio {
     history: History,
     channel: usize,
     pattern: usize,
-    page: usize,
+    playlist_zoom: f32,
+    playlist_snap: usize,
+    selected_clip: Option<u32>,
+    clip_drag: Option<ui::ClipDrag>,
+    ruler_drag_bar: Option<usize>,
+    browser_open: bool,
     pattern_mode: bool,
     editor_mode: EditorMode,
     focus: bool,
@@ -153,7 +158,12 @@ impl Studio {
             history: History::default(),
             channel: 0,
             pattern: 0,
-            page: 0,
+            playlist_zoom: 136.,
+            playlist_snap: 16,
+            selected_clip: None,
+            clip_drag: None,
+            ruler_drag_bar: None,
+            browser_open: false,
             pattern_mode: false,
             editor_mode: EditorMode::Step,
             focus: false,
@@ -176,6 +186,7 @@ impl Studio {
         }
     }
     fn clamp_selection(&mut self) {
+        self.song.clamp_loop_range();
         let max_ch = self.song.channels.len().saturating_sub(1);
         let max_pat = self.song.patterns.len().saturating_sub(1);
         self.channel = self.channel.min(max_ch);
@@ -183,7 +194,13 @@ impl Studio {
         if let Some(bus) = &mut self.bus {
             *bus = (*bus).min(max_ch);
         }
-        self.page = (self.page / 8 * 8).min(MAX_SONG_BARS.saturating_sub(8));
+        self.playlist_zoom = self.playlist_zoom.clamp(48., 320.);
+        if self
+            .selected_clip
+            .is_some_and(|id| !self.song.clips.iter().any(|c| c.id == id))
+        {
+            self.selected_clip = None;
+        }
         let pat_steps = self.song.patterns[self.pattern].steps() as u16;
         self.length = self.length.clamp(1, pat_steps.max(1));
     }
@@ -233,7 +250,9 @@ impl Studio {
                 self.saved = self.song.clone();
                 self.channel = 0;
                 self.pattern = 0;
-                self.page = 0;
+                self.selected_clip = None;
+                self.clip_drag = None;
+                self.ruler_drag_bar = None;
                 self.pattern_mode = false;
                 self.bus = Some(0);
                 self.clamp_selection();
@@ -290,7 +309,8 @@ impl Studio {
             .toggle_note(self.pattern, ch_id, step, pitch, length, self.velocity);
     }
     fn capture(&mut self, ctx: &egui::Context) {
-        if self.view == View::Library && self.library.busy() {
+        if (self.view == View::Library || self.browser_open) && self.library.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
             return;
         }
         let Some(path) = self.screenshot.as_ref() else {
@@ -374,16 +394,25 @@ impl eframe::App for Studio {
 }
 
 fn main() -> eframe::Result<()> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let mut screenshot = None;
     let mut view = View::Arrange;
     let mut library = None;
+    let mut browser_open = false;
     let mut audio_modal = false;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
         if arg == "--library" {
             view = View::Library;
             library = args.next().map(PathBuf::from);
+        } else if arg == "--browser" {
+            browser_open = true;
+            if args
+                .peek()
+                .is_some_and(|next| !next.to_string_lossy().starts_with("--"))
+            {
+                library = args.next().map(PathBuf::from);
+            }
         } else if arg == "--mixer" {
             view = View::Mixer
         } else if arg == "--sampler" {
@@ -412,6 +441,7 @@ fn main() -> eframe::Result<()> {
             ui::theme(&cc.egui_ctx);
             let mut studio = Studio::new(song, screenshot);
             studio.view = view;
+            studio.browser_open = browser_open;
             studio.audio_modal = audio_modal;
             if let Some(folder) = library {
                 studio.library.browse(folder)

@@ -35,16 +35,22 @@ has been exercised so far.
 2. **Space** plays or pauses. **Stop** rewinds. Click a bar number to seek.
    Drag numeric fields or click to type. **Pattern** loops the active pattern
    across all channels. **Song** loops the arrangement.
-3. Use the pattern dropdown, **+ Pat**, **Clone**, **×**, inline pattern name
-   and **Bars** (`1–16`) to build variable-length multi-channel patterns.
-   Multi-bar patterns scroll horizontally with bar dividers. Click an empty
-   arrangement bar to place the active pattern, click a clip to select its
-   pattern or Shift-click to replace. Drag to move, Shift-drag to copy and
-   right-click to erase. Placing a clip extends **Bars** up to 256 bars. Use
-   Prev/Next to page through bars and **+ Track** to add playlist tracks.
-4. Set level and pan per channel. Mute overrides solo. **Volume automation**
-   edits the selected channel in Song mode. Drag near a bar boundary to set a
-   percentage of the channel level. The line interpolates between points.
+3. Use the pattern dropdown, **+ Pat**, **Clone**, **Split**, **×**, inline
+   pattern name and **Bars** (`1–16`) to build variable-length multi-channel
+   patterns. Multi-bar patterns scroll horizontally with bar dividers. In the
+   freeform **Arrangement** timeline, choose **Snap** (`Bar`, `Beat`, `1/16`)
+   and adjust **Zoom** with `-` / `+` or Ctrl/Cmd+scroll. Click an empty lane
+   to place the active pattern, click a clip to select it, drag to move
+   (Shift-drag copies), drag left/right edges to trim or tile with preserved
+   phase, Alt-click to mute, Shift-click to replace, press Delete to remove,
+   or right-click for **Make unique**, **Split by channel**, mute, replace,
+   duplicate and delete. Drag on the bar ruler (or click **Loop**) to set a
+   loop range with brackets; double-click or right-click the ruler to clear it.
+   Use **+ Track** to add up to 32 playlist tracks. **Bars** grows up to 256.
+4. Set level and pan per channel. Mute overrides solo. **Vol auto**
+   edits the selected channel in Song mode directly beneath the playlist at
+   matching zoom and scroll. Drag near a bar boundary to set a percentage of
+   the channel level. The line interpolates between points.
 5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save as** creates a new
    version 5 JSON file. **Open** reads v1 browser and v2–v4 desktop files. The
    browser only reads version 1. Use a fresh filename for each save or export.
@@ -53,14 +59,20 @@ has been exercised so far.
 
 ## Sample library
 
-In **Library**, choose a folder or drop one onto the window. You can also
-run `cargo run --release -- --library /path/to/samples`. OxyLoops searches
-the folder and its subfolders for WAV files. The scan skips nested symbolic
-links and stops after 50,000 directory entries. Use **Refresh** after adding
-files, or choose a smaller folder if the browser reports a scan limit.
+Click **Browser** (or press **F8**) to toggle the docked left sample browser
+sidebar alongside **Arrange**, **Sampler** and **Mixer** (launch directly with
+`cargo run --release -- --browser /path/to/samples`), or switch to full-screen
+**Library** (`--library /path/to/samples`). Choose a folder or drop one onto
+the window. OxyLoops searches the folder and its subfolders for WAV files. The
+scan skips nested symbolic links and stops after 50,000 directory entries. Use
+**Refresh** / **Reload** after adding files, or choose a smaller folder if the
+browser reports a scan limit.
 
 - Search by filename or folder. Star a file to include it in **Favorites**.
   Folder choice and favorites last for the current session.
+- In the sidebar, click to select/preview, double-click (or use **Load ->**) to
+  load into the selected channel without leaving your view, or click **+ Chan**
+  to append a new sampler channel.
 - Select a file or use the up/down keys outside the search field. The
   waveform, duration, sample rate and channels describe the original file.
   With transport stopped, use **Preview** or turn on **Auto-preview**.
