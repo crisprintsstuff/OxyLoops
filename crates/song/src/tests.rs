@@ -24,7 +24,7 @@ fn v1_migration_and_v7_round_trip() {
     let legacy =
         serde_json::json!({"version": 1, "bpm": 130, "swing": 25, "tracks": vec![track; 6]});
     let song = Song::load(legacy.to_string().as_bytes()).unwrap();
-    assert_eq!(song.version(), 7);
+    assert_eq!(song.version(), 8);
     assert_eq!(song.mixer_tracks.len(), 8);
     assert_eq!(song.mixer_tracks[0].level, 80);
     assert_eq!(song.channels[0].level, 100);
@@ -86,7 +86,7 @@ fn v5_migration_and_v7_round_trip() {
         "next_id": 100
     });
     let migrated = Song::load(v5.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 7);
+    assert_eq!(migrated.version(), 8);
     assert_eq!(migrated.mixer_tracks.len(), 8);
     assert_eq!(migrated.mixer_tracks[0].level, 80);
     assert_eq!(migrated.channels[0].level, 100);
@@ -172,7 +172,7 @@ fn v2_v3_v4_migration_preserves_differing_banks_samples_volume_and_inserts() {
         "lanes": lanes,
     });
     let migrated = Song::load(v4.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 7);
+    assert_eq!(migrated.version(), 8);
     assert_eq!(migrated.patterns.len(), 2);
     assert_eq!(migrated.mixer_tracks[0].inserts.slots.len(), 1);
     assert_eq!(migrated.mixer_tracks[1].pan, -50);
@@ -1431,7 +1431,7 @@ mod live {
         });
 
         let migrated = Song::load(v6.to_string().as_bytes()).unwrap();
-        assert_eq!(migrated.version(), 7);
+        assert_eq!(migrated.version(), 8);
         assert_eq!(migrated.mixer_tracks.len(), 8);
         assert_eq!(migrated.mixer_tracks[0].level, 72);
         assert_eq!(migrated.mixer_tracks[0].inserts, eq_chain);
@@ -1924,6 +1924,309 @@ mod live {
         assert_ne!(modulated, unmod.render(None));
 
         assert_live_offline_parity(song, "universal_automation_clips");
+    }
+
+    #[test]
+    fn v7_migration_and_v8_round_trip() {
+        let current = Song {
+            bpm: 128,
+            ..Default::default()
+        };
+        let mut v7: serde_json::Value = serde_json::to_value(&current).unwrap();
+        v7["version"] = 7.into();
+        let obj = v7.as_object_mut().unwrap();
+        obj.remove("audio_assets");
+        obj.remove("audio_clips");
+        obj.remove("midi_mappings");
+        let migrated = Song::load(v7.to_string().as_bytes()).unwrap();
+        assert_eq!(migrated.version(), 8);
+        assert_eq!(migrated.bpm, 128);
+        assert!(migrated.audio_assets.is_empty());
+        assert!(migrated.audio_clips.is_empty());
+        assert!(migrated.midi_mappings.is_empty());
+        let saved = migrated.save();
+        assert_eq!(Song::load(&saved).unwrap(), migrated);
+
+        // Unsupported version 9 must fail.
+        let mut v9 = v7;
+        v9["version"] = 9.into();
+        assert!(Song::load(v9.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn audio_asset_clip_trim_gc_and_live_offline_parity() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        song.clips.clear();
+        let rate = RATE as u32;
+        let len_frames = rate as usize * 2;
+        let mut pcm = Vec::with_capacity(len_frames * 2);
+        for i in 0..len_frames {
+            let t = i as f32 / rate as f32;
+            let s = (t * 440. * std::f32::consts::TAU).sin() * 0.4;
+            pcm.push((s * 32767.) as i16);
+            pcm.push((-s * 32767.) as i16);
+        }
+        let asset = AudioAsset::from_pcm_i16(0, "Long Sine".into(), rate, 2, pcm).unwrap();
+        let trk_id = song.mixer_tracks[6].id;
+        let ac_id = song.add_audio_asset_and_clip(asset, 0, trk_id, 0).unwrap();
+        song.audio_clips[0].fade_in_ms = 10;
+        song.audio_clips[0].fade_out_ms = 15;
+        song.mixer_tracks[6].inserts.slots.push(Insert {
+            bypass: false,
+            effect: Effect::Filter {
+                mode: synth::FilterMode::LowPass,
+                cutoff: 3200,
+                resonance: 10,
+                drive: 0,
+                mix: 100,
+            },
+        });
+
+        // Left trim preserves phase offset.
+        let orig_end = song.audio_clips[0].start_tick + song.audio_clips[0].length_ticks;
+        song.trim_audio_clip_left_from(ac_id, 0, orig_end, 0, 48);
+        assert_eq!(song.audio_clips[0].start_tick, 48);
+        assert!(song.audio_clips[0].offset_frames > 0);
+        song.bars = 1;
+        song.audio_clips[0].length_ticks = 96;
+        song.validate().unwrap();
+        assert_live_offline_parity(song.clone(), "audio_clip_routed");
+
+        // Removing the only clip referencing an asset garbage-collects the asset.
+        song.remove_audio_clip(ac_id);
+        assert!(song.audio_clips.is_empty());
+        assert!(song.audio_assets.is_empty());
+    }
+
+    #[test]
+    fn midi_codec_smf_round_trip_and_cc_mapping() {
+        use crate::midi::{
+            MidiCcMapping, MidiMessage, encode_midi_bytes, export_smf, import_smf, parse_midi_bytes,
+        };
+        // NoteOn vel=0 normalizes to NoteOff.
+        assert_eq!(
+            parse_midi_bytes(&[0x92, 60, 0]),
+            Some(MidiMessage::NoteOff {
+                channel: 2,
+                pitch: 60
+            })
+        );
+        for msg in [
+            MidiMessage::NoteOn {
+                channel: 1,
+                pitch: 64,
+                velocity: 99,
+            },
+            MidiMessage::NoteOff {
+                channel: 1,
+                pitch: 64,
+            },
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 74,
+                value: 100,
+            },
+            MidiMessage::PitchBend {
+                channel: 3,
+                value: -1024,
+            },
+            MidiMessage::Clock,
+            MidiMessage::Start,
+            MidiMessage::Continue,
+            MidiMessage::Stop,
+        ] {
+            let (buf, len) = encode_midi_bytes(msg);
+            assert_eq!(parse_midi_bytes(&buf[..len]), Some(msg));
+        }
+
+        // SMF export -> import round-trip.
+        let mut song = Song {
+            bpm: 132,
+            ..Default::default()
+        };
+        let ch = ch_id(&song, 7);
+        song.place_note(
+            0,
+            ch,
+            Note {
+                tick: 0,
+                pitch: 60,
+                length: 48,
+                velocity: 88,
+                pan: 0,
+                slide: false,
+            },
+        );
+        song.place_note(
+            0,
+            ch,
+            Note {
+                tick: 48,
+                pitch: 67,
+                length: 24,
+                velocity: 72,
+                pan: 0,
+                slide: false,
+            },
+        );
+        let smf_bytes = export_smf(&song, Some(0));
+        let imported = import_smf(&smf_bytes).unwrap();
+        assert_eq!(imported.bpm, Some(132));
+        assert_eq!(imported.tracks.len(), 1);
+        assert_eq!(imported.tracks[0].notes.len(), 2);
+        assert_eq!(imported.tracks[0].notes[0].pitch, 60);
+        assert_eq!(imported.tracks[0].notes[1].pitch, 67);
+
+        let mut target_song = Song::default();
+        let count = target_song.import_smf_into_pattern(&imported, 0, 7);
+        assert_eq!(count, 2);
+        target_song.validate().unwrap();
+
+        // CC mapping applies normalized targets and validates.
+        let trk_id = target_song.mixer_tracks[0].id;
+        target_song.midi_mappings.push(MidiCcMapping {
+            cc: 7,
+            midi_channel: None,
+            target: AutomationTarget::TrackLevel { track_id: trk_id },
+        });
+        assert!(
+            target_song
+                .apply_normalized_target(AutomationTarget::TrackLevel { track_id: trk_id }, 0.8)
+        );
+        assert_eq!(target_song.mixer_tracks[0].level, 100);
+        assert!(target_song.apply_normalized_target(AutomationTarget::MasterLevel, 0.4));
+        assert_eq!(target_song.master, 50);
+        target_song.validate().unwrap();
+    }
+
+    #[test]
+    fn project_bundle_round_trip_and_zip_security() {
+        let mut song = Song::default();
+        let wav = oxyloops_engine::wav(&[0.2, 0.5, -0.4, 0.1]);
+        let mut sample = Sample::from_wav("kick.wav".into(), &wav).unwrap();
+        sample.start = 1;
+        sample.end = 4;
+        sample.reverse = true;
+        sample.fade_in = 5;
+        song.channels[0].sample = Some(sample);
+
+        let asset = AudioAsset::from_wav(0, "pad.wav".into(), &wav).unwrap();
+        let trk_id = song.mixer_tracks[7].id;
+        song.add_audio_asset_and_clip(asset, 1, trk_id, 0).unwrap();
+
+        let archive = song.save_bundle().unwrap();
+        assert!(bundle::is_zip(&archive));
+        let files = bundle::read_zip(&archive).unwrap();
+        let manifest_text = std::str::from_utf8(&files["project.json"]).unwrap();
+        assert!(!manifest_text.contains("\"source\""));
+        assert!(files.contains_key(&format!("audio/ch-{}.wav", song.channels[0].id)));
+        assert!(files.contains_key(&format!("audio/asset-{}.wav", song.audio_assets[0].id)));
+
+        let loaded = Song::load_any(&archive).unwrap();
+        assert_eq!(loaded, song);
+        assert_eq!(loaded.channels[0].sample.as_ref().unwrap().start, 1);
+        assert!(loaded.channels[0].sample.as_ref().unwrap().reverse);
+
+        // Path traversal rejected on write and read.
+        assert!(
+            bundle::write_zip(&[bundle::ZipEntry {
+                name: "../evil.wav".into(),
+                compress: false,
+                data: vec![1, 2, 3],
+            }])
+            .is_err()
+        );
+
+        // CRC mismatch rejected on read.
+        let mut corrupt = archive.clone();
+        if let Some(pos) = corrupt.windows(4).position(|w| w == b"PK\x01\x02") {
+            corrupt[pos + 16] ^= 0xFF;
+        }
+        assert!(bundle::read_zip(&corrupt).is_err());
+
+        // Oversized declared uncompressed length (zip-bomb guard) rejected on read.
+        let mut bomb = archive;
+        if let Some(pos) = bomb.windows(4).position(|w| w == b"PK\x01\x02") {
+            let huge = (bundle::MAX_ENTRY_BYTES as u32 + 1).to_le_bytes();
+            bomb[pos + 24..pos + 28].copy_from_slice(&huge);
+        }
+        assert!(bundle::read_zip(&bomb).is_err());
+    }
+
+    #[test]
+    fn render_stems_and_stems_zip() {
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        let kick_id = ch_id(&song, 0);
+        song.place_note(
+            0,
+            kick_id,
+            Note {
+                tick: 0,
+                pitch: ROOT_PITCH,
+                length: 12,
+                velocity: 100,
+                pan: 0,
+                slide: false,
+            },
+        );
+        let stems = song.render_stems(true);
+        assert!(stems.len() >= 2);
+        assert_eq!(stems[0].filename, "00-master.wav");
+        assert!(stems.iter().any(|s| s.filename == "01-kick.wav"));
+        assert!(stems[0].audio.iter().any(|&v| v.abs() > 0.01));
+        assert!(
+            stems
+                .iter()
+                .find(|s| s.filename == "01-kick.wav")
+                .unwrap()
+                .audio
+                .iter()
+                .any(|&v| v.abs() > 0.01)
+        );
+        let zip_bytes = bundle::write_stems_zip(&stems).unwrap();
+        let entries = bundle::read_zip(&zip_bytes).unwrap();
+        assert!(entries.contains_key("00-master.wav"));
+        assert!(entries.contains_key("01-kick.wav"));
+    }
+
+    #[test]
+    fn metronome_command_is_live_only() {
+        assert_eq!(
+            Command::decode(Command::SetMetronome(true).encode()),
+            Some(Command::SetMetronome(true))
+        );
+        assert_eq!(
+            Command::decode(Command::SetMetronome(false).encode()),
+            Some(Command::SetMetronome(false))
+        );
+        let mut song = Song {
+            bars: 1,
+            bpm: 120,
+            ..Default::default()
+        };
+        song.clips.clear();
+        assert!(song.render(None).iter().all(|&v| v == 0.));
+
+        let mut engine = LiveEngine::new(song);
+        engine.apply_command(Command::SetMetronome(true));
+        engine.apply_command(Command::SetPlaying(true));
+        let mut buf = [[0f32; 2]; BLOCK];
+        let mut peak = 0f32;
+        for _ in 0..4 {
+            engine.render_block(&mut buf);
+            for frame in &buf {
+                peak = peak.max(frame[0].abs());
+            }
+        }
+        assert!(peak > 0.1, "expected live metronome click, got peak {peak}");
     }
 }
 

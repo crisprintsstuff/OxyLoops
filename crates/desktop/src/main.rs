@@ -1,17 +1,27 @@
 mod audio;
 mod library;
+mod midi;
+mod recovery;
 mod ui;
 use audio::Audio;
 use eframe::egui::{self, ViewportCommand};
-use oxyloops_song::{MAX_CHANNELS, NoteKey, Sample, Song, TICKS_PER_STEP, ZERO_LEVELS};
+use oxyloops_song::{
+    AudioAsset, AutomationTarget, MAX_CHANNELS, Note, NoteKey, Sample, Song, TICKS_PER_BAR,
+    TICKS_PER_STEP, ZERO_LEVELS, bundle, midi::SmfImport,
+};
 use std::{
     collections::{BTreeSet, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
+    time::{Duration, Instant},
 };
 
-const LIMIT: u64 = 48 * 1024 * 1024;
+const LIMIT: u64 = 256 * 1024 * 1024;
+const ASSET_LIMIT: u64 = 64 * 1024 * 1024;
+const SMF_LIMIT: u64 = 8 * 1024 * 1024;
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum View {
     #[default]
@@ -28,11 +38,20 @@ enum EditorMode {
     PianoRoll,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum RecordMode {
+    #[default]
+    Notes,
+    Audio,
+}
+
 enum Finished {
     Opened(Box<Song>),
     Saved(Box<Song>),
     Imported(usize, Sample),
-    Exported,
+    ImportedAsset(AudioAsset),
+    ImportedMidi(usize, SmfImport),
+    Exported(String),
 }
 
 fn import(path: &Path) -> Result<Sample, String> {
@@ -53,15 +72,59 @@ fn import(path: &Path) -> Result<Sample, String> {
     )
 }
 
+fn import_audio_file(path: &Path) -> Result<AudioAsset, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(ASSET_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > ASSET_LIMIT {
+        return Err("Audio file exceeds 64 MiB".into());
+    }
+    let name = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let label = if name.trim().is_empty() {
+        "Audio".into()
+    } else {
+        name
+    };
+    AudioAsset::from_wav(0, label, &bytes)
+}
+
+fn import_smf_file(path: &Path) -> Result<SmfImport, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(SMF_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > SMF_LIMIT {
+        return Err("MIDI file exceeds 8 MiB".into());
+    }
+    oxyloops_song::midi::import_smf(&bytes)
+}
+
+fn wav_duration_exceeds_10s(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::File::open(path).and_then(|f| {
+        let mut buf = Vec::new();
+        f.take(ASSET_LIMIT).read_to_end(&mut buf)?;
+        Ok(buf)
+    }) else {
+        return false;
+    };
+    Sample::from_wav("probe".into(), &bytes).is_err()
+        && AudioAsset::from_wav(0, "probe".into(), &bytes).is_ok()
+}
+
 fn open(path: &Path) -> Result<Song, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMIT {
-        return Err("Project exceeds 48 MiB".into());
+        return Err("Project exceeds 256 MiB".into());
     }
-    Song::load(&bytes)
+    Song::load_any(&bytes)
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -114,6 +177,8 @@ struct Studio {
     clip_drag: Option<ui::ClipDrag>,
     selected_auto_clip: Option<u32>,
     auto_drag: Option<ui::AutoDrag>,
+    selected_audio_clip: Option<u32>,
+    audio_drag: Option<ui::AudioDrag>,
     eq_band: usize,
     ruler_drag_bar: Option<usize>,
     pr_snap: u32,
@@ -140,7 +205,26 @@ struct Studio {
     audio_modal: bool,
     audio_config: audio::AudioConfig,
     audio_devices: Vec<audio::DeviceInfo>,
+    input_devices: Vec<audio::DeviceInfo>,
     audio_notice: String,
+    midi: midi::MidiHost,
+    midi_config: midi::MidiConfig,
+    midi_inputs: Vec<String>,
+    midi_outputs: Vec<String>,
+    midi_notice: String,
+    midi_activity: Option<Instant>,
+    midi_learn_target: Option<AutomationTarget>,
+    metronome: bool,
+    rec_armed: bool,
+    rec_mode: RecordMode,
+    rec_notes: HashMap<(usize, u8), (u32, u8)>,
+    rec_take_count: usize,
+    recovery: recovery::RecoveryStore,
+    recovery_prompt: Option<recovery::RecoveryMeta>,
+    edit_gen: u64,
+    autosaved_gen: u64,
+    last_autosave: Instant,
+    autosave_job: Option<mpsc::Receiver<Result<u64, String>>>,
     status: String,
     close_prompt: bool,
     job: Option<mpsc::Receiver<Result<Finished, String>>>,
@@ -155,12 +239,23 @@ struct Studio {
 }
 impl Studio {
     fn new(song: Song, screenshot: Option<PathBuf>) -> Self {
-        let audio = Audio::new(screenshot.is_none(), &song);
-        let audio_devices = if screenshot.is_none() {
+        let live = screenshot.is_none();
+        let audio = Audio::new(live, &song);
+        let audio_devices = if live {
             Audio::list_devices()
         } else {
             Vec::new()
         };
+        let input_devices = if live {
+            Audio::list_input_devices()
+        } else {
+            Vec::new()
+        };
+        let midi = midi::MidiHost::new(live);
+        let midi_inputs = midi.list_inputs();
+        let midi_outputs = midi.list_outputs();
+        let recovery = recovery::RecoveryStore::default_dir();
+        let recovery_prompt = if live { recovery.pending() } else { None };
         Self {
             saved: song.clone(),
             song,
@@ -168,7 +263,26 @@ impl Studio {
             audio_modal: false,
             audio_config: audio::AudioConfig::default(),
             audio_devices,
+            input_devices,
             audio_notice: String::new(),
+            midi,
+            midi_config: midi::MidiConfig::default(),
+            midi_inputs,
+            midi_outputs,
+            midi_notice: String::new(),
+            midi_activity: None,
+            midi_learn_target: None,
+            metronome: false,
+            rec_armed: false,
+            rec_mode: RecordMode::Notes,
+            rec_notes: HashMap::new(),
+            rec_take_count: 0,
+            recovery,
+            recovery_prompt,
+            edit_gen: 0,
+            autosaved_gen: 0,
+            last_autosave: Instant::now(),
+            autosave_job: None,
             history: History::default(),
             channel: 0,
             pattern: 0,
@@ -178,6 +292,8 @@ impl Studio {
             clip_drag: None,
             selected_auto_clip: None,
             auto_drag: None,
+            selected_audio_clip: None,
+            audio_drag: None,
             eq_band: 2,
             ruler_drag_bar: None,
             pr_snap: TICKS_PER_STEP as u32,
@@ -239,6 +355,13 @@ impl Studio {
         {
             self.selected_auto_clip = None;
         }
+        if self
+            .selected_audio_clip
+            .is_some_and(|id| !self.song.audio_clips.iter().any(|c| c.id == id))
+        {
+            self.selected_audio_clip = None;
+            self.audio_drag = None;
+        }
         let pat_steps = self.song.patterns[self.pattern].steps() as u16;
         let pat_ticks = self.song.patterns[self.pattern].ticks() as u32;
         self.length = self.length.clamp(1, pat_steps.max(1));
@@ -267,6 +390,115 @@ impl Studio {
             self.audio.release_live_notes();
         }
     }
+    fn current_tick(&self, phase: f32) -> u32 {
+        let pat_ticks = self.song.patterns[self.pattern].ticks().max(1);
+        let raw = if self.pattern_mode {
+            (phase * pat_ticks as f32).round() as usize
+        } else {
+            let (loop_start, loop_bars) = self.song.song_loop_bars();
+            let abs_bars = loop_start as f32 + phase * loop_bars as f32;
+            (abs_bars * TICKS_PER_BAR as f32).round() as usize % pat_ticks
+        };
+        raw.min(pat_ticks - 1) as u32
+    }
+    fn record_note_on(&mut self, ch: usize, pitch: u8, velocity: u8, phase: f32) {
+        let (playing, _) = self.audio.status();
+        if !self.rec_armed || self.rec_mode != RecordMode::Notes || !playing {
+            return;
+        }
+        let raw = self.current_tick(phase);
+        let tick = midi::quantize_tick(raw, self.pr_snap, self.midi_config.quantize_record);
+        self.rec_notes
+            .insert((ch, pitch), (tick, velocity.clamp(1, 100)));
+    }
+    fn record_note_off(&mut self, ch: usize, pitch: u8, phase: f32) {
+        let Some((start_tick, velocity)) = self.rec_notes.remove(&(ch, pitch)) else {
+            return;
+        };
+        let Some(ch_id) = self.song.channels.get(ch).map(|c| c.id) else {
+            return;
+        };
+        let pat_ticks = self.song.patterns[self.pattern].ticks() as u32;
+        let now_tick = midi::quantize_tick(
+            self.current_tick(phase),
+            self.pr_snap,
+            self.midi_config.quantize_record,
+        );
+        let len = if now_tick > start_tick {
+            now_tick - start_tick
+        } else {
+            self.pr_snap.max(TICKS_PER_STEP as u32)
+        };
+        let note = Note {
+            tick: start_tick.min(pat_ticks.saturating_sub(1)),
+            pitch,
+            length: len.min(pat_ticks.saturating_sub(start_tick)).max(1),
+            velocity: velocity.clamp(1, 100),
+            pan: 0,
+            slide: false,
+        };
+        self.song.place_note(self.pattern, ch_id, note);
+    }
+    fn finish_audio_recording(&mut self) {
+        if !self.audio.is_recording_audio() {
+            return;
+        }
+        let take_num = self.rec_take_count + 1;
+        let name = format!("Take {take_num}");
+        if let Some(res) = self.audio.stop_recording(name) {
+            match res {
+                Ok(take) => {
+                    self.rec_take_count = take_num;
+                    let trk = self.song.channels[self.channel].mixer_track;
+                    let free_track = (0..self.song.playlist_tracks.len()).find(|&t| {
+                        !self.song.clips.iter().any(|c| c.track == t)
+                            && !self.song.audio_clips.iter().any(|a| a.track == t)
+                    });
+                    let pl_trk = free_track
+                        .or_else(|| self.song.add_playlist_track())
+                        .unwrap_or(0);
+                    let dropped = take.dropped_samples;
+                    if let Some(id) = self
+                        .song
+                        .add_audio_asset_and_clip(take.asset, pl_trk, trk, 0)
+                    {
+                        self.selected_audio_clip = Some(id);
+                        self.status = if dropped > 0 {
+                            format!("Recorded Take {take_num} ({dropped} dropped samples)")
+                        } else {
+                            format!("Recorded Take {take_num} onto Playlist")
+                        };
+                    }
+                }
+                Err(e) => {
+                    self.status = format!("Recording error • {e}");
+                }
+            }
+        }
+    }
+    fn toggle_transport_play(&mut self) {
+        let (playing, _) = self.audio.status();
+        if playing {
+            self.finish_audio_recording();
+            self.rec_notes.clear();
+            self.audio.toggle();
+        } else {
+            if self.rec_armed && self.rec_mode == RecordMode::Audio {
+                let dev = self.audio_config.input_device.clone();
+                if let Err(err) = self.audio.start_recording(dev.as_deref()) {
+                    self.status = format!("Input error • {err}");
+                } else {
+                    self.status = "Recording audio…".into();
+                }
+            }
+            self.audio.toggle();
+        }
+    }
+    fn stop_transport(&mut self) {
+        self.finish_audio_recording();
+        self.rec_notes.clear();
+        self.audio.stop();
+    }
     fn background(&mut self, job: impl FnOnce() -> Result<Finished, String> + Send + 'static) {
         if self.job.is_some() {
             return;
@@ -285,12 +517,33 @@ impl Studio {
         let channel = self.channel.min(MAX_CHANNELS - 1);
         self.background(move || import(&path).map(|sample| Finished::Imported(channel, sample)));
     }
+    fn import_audio_asset(&mut self, path: PathBuf) {
+        self.background(move || import_audio_file(&path).map(Finished::ImportedAsset));
+    }
+    fn import_midi(&mut self, path: PathBuf) {
+        let pat_idx = self.pattern;
+        self.background(move || {
+            import_smf_file(&path).map(|smf| Finished::ImportedMidi(pat_idx, smf))
+        });
+    }
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.autosave_job {
+            match rx.try_recv() {
+                Ok(Ok(rev)) => {
+                    self.autosaved_gen = self.autosaved_gen.max(rev);
+                    self.autosave_job = None;
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.autosave_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(job) = &self.job else { return };
         let result = match job.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                ctx.request_repaint_after(Duration::from_millis(16));
                 return;
             }
             Err(mpsc::TryRecvError::Disconnected) => Err("File operation interrupted".into()),
@@ -298,7 +551,7 @@ impl Studio {
         self.job = None;
         self.status = match result {
             Ok(Finished::Opened(song)) => {
-                self.audio.stop();
+                self.stop_transport();
                 self.song = *song;
                 self.saved = self.song.clone();
                 self.channel = 0;
@@ -307,6 +560,8 @@ impl Studio {
                 self.clip_drag = None;
                 self.selected_auto_clip = None;
                 self.auto_drag = None;
+                self.selected_audio_clip = None;
+                self.audio_drag = None;
                 self.eq_band = 2;
                 self.ruler_drag_bar = None;
                 self.selected_notes.clear();
@@ -315,20 +570,59 @@ impl Studio {
                 self.pattern_mode = false;
                 self.bus = Some(0);
                 self.clamp_selection();
+                self.refresh();
                 "Project opened".into()
             }
             Ok(Finished::Imported(channel, sample)) => {
-                self.audio.stop();
+                self.stop_transport();
                 self.channel = channel.min(self.song.channels.len().saturating_sub(1));
                 self.view = View::Sampler;
                 self.song.channels[self.channel].sample = Some(sample);
                 "Sample loaded. Project saves include the complete recording.".into()
             }
+            Ok(Finished::ImportedAsset(asset)) => {
+                let name = asset.name.clone();
+                let mixer_track = self.song.channels[self.channel].mixer_track;
+                let free_track = (0..self.song.playlist_tracks.len()).find(|&t| {
+                    !self.song.clips.iter().any(|c| c.track == t)
+                        && !self.song.audio_clips.iter().any(|a| a.track == t)
+                });
+                let track = free_track
+                    .or_else(|| self.song.add_playlist_track())
+                    .unwrap_or(0);
+                if let Some(id) = self
+                    .song
+                    .add_audio_asset_and_clip(asset, track, mixer_track, 0)
+                {
+                    self.selected_audio_clip = Some(id);
+                    self.selected_clip = None;
+                    self.selected_auto_clip = None;
+                    self.view = View::Arrange;
+                    format!("Imported audio clip: {name}")
+                } else {
+                    "Could not add audio clip (limit reached)".into()
+                }
+            }
+            Ok(Finished::ImportedMidi(pat_idx, smf)) => {
+                let count = self
+                    .song
+                    .import_smf_into_pattern(&smf, pat_idx, self.channel);
+                if let Some(bpm) = smf.bpm {
+                    self.song.bpm = bpm;
+                }
+                if count > 0 {
+                    format!("Imported {count} MIDI note(s)")
+                } else {
+                    "No note events found in MIDI file".into()
+                }
+            }
             Ok(Finished::Saved(song)) => {
                 self.saved = *song;
+                self.autosaved_gen = self.edit_gen;
+                self.recovery.clear();
                 "Project saved".into()
             }
-            Ok(Finished::Exported) => "Exported stereo WAV".into(),
+            Ok(Finished::Exported(msg)) => msg,
             Err(error) => format!("File error • {error}"),
         };
     }
@@ -353,25 +647,124 @@ impl Studio {
             if wav {
                 write_new(&path, &oxyloops_engine::stereo_wav(&song.render(None)))
                     .map_err(|e| e.to_string())?;
-                Ok(Finished::Exported)
+                Ok(Finished::Exported("Exported stereo WAV".into()))
             } else {
                 write_new(&path, &song.save()).map_err(|e| e.to_string())?;
                 Ok(Finished::Saved(Box::new(song)))
             }
         });
     }
+    fn save_bundle(&mut self) {
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name(format!("OxyLoops-{}bpm.oxyloops.zip", self.song.bpm))
+            .add_filter("OxyLoops bundle", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("zip");
+        }
+        if path.exists() {
+            self.status = "Choose a new filename to keep the existing bundle safe".into();
+            return;
+        }
+        let song = self.song.clone();
+        self.background(move || {
+            let bytes = song.save_bundle()?;
+            write_new(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(Finished::Saved(Box::new(song)))
+        });
+    }
+    fn export_stems_zip(&mut self) {
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name(format!("OxyLoops-{}bpm-stems.zip", self.song.bpm))
+            .add_filter("ZIP archive", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("zip");
+        }
+        if path.exists() {
+            self.status = "Choose a new filename to keep the existing file safe".into();
+            return;
+        }
+        let song = self.song.clone();
+        self.background(move || {
+            let stems = song.render_stems(true);
+            let bytes = bundle::write_stems_zip(&stems)?;
+            write_new(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(Finished::Exported(format!(
+                "Exported {} stems to ZIP",
+                stems.len()
+            )))
+        });
+    }
+    fn export_stems_folder(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let song = self.song.clone();
+        self.background(move || {
+            let stems = song.render_stems(true);
+            for stem in &stems {
+                if dir.join(&stem.filename).exists() {
+                    return Err(format!(
+                        "Destination {} already exists; choose an empty folder",
+                        stem.filename
+                    ));
+                }
+            }
+            for stem in &stems {
+                let bytes = oxyloops_engine::stereo_wav(&stem.audio);
+                write_new(&dir.join(&stem.filename), &bytes).map_err(|e| e.to_string())?;
+            }
+            Ok(Finished::Exported(format!(
+                "Exported {} stem WAV files",
+                stems.len()
+            )))
+        });
+    }
+    fn export_midi(&mut self, pattern_idx: Option<usize>) {
+        let label = match pattern_idx {
+            Some(i) => format!("OxyLoops-pattern-{}.mid", i + 1),
+            None => format!("OxyLoops-{}bpm.mid", self.song.bpm),
+        };
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name(&label)
+            .add_filter("MIDI file", &["mid", "midi"])
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("mid");
+        }
+        if path.exists() {
+            self.status = "Choose a new filename to keep the existing MIDI file safe".into();
+            return;
+        }
+        let song = self.song.clone();
+        self.background(move || {
+            let bytes = oxyloops_song::midi::export_smf(&song, pattern_idx);
+            write_new(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(Finished::Exported("Exported MIDI file".into()))
+        });
+    }
     fn toggle_note(&mut self, step: u16, pitch: u8, length: u16) {
         let Some(ch_id) = self.song.channels.get(self.channel).map(|c| c.id) else {
             return;
         };
-        let tick = u32::from(step) * oxyloops_song::TICKS_PER_STEP as u32;
-        let len = u32::from(length.max(1)) * oxyloops_song::TICKS_PER_STEP as u32;
+        let tick = u32::from(step) * TICKS_PER_STEP as u32;
+        let len = u32::from(length.max(1)) * TICKS_PER_STEP as u32;
         self.song
             .toggle_note(self.pattern, ch_id, tick, pitch, len, self.velocity);
     }
     fn capture(&mut self, ctx: &egui::Context) {
         if (self.view == View::Library || self.browser_open) && self.library.busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            ctx.request_repaint_after(Duration::from_millis(30));
             return;
         }
         let Some(path) = self.screenshot.as_ref() else {
@@ -404,11 +797,14 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && (self.song != self.saved || self.job.is_some())
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.close_prompt = true;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.song != self.saved || self.job.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.close_prompt = true;
+            } else {
+                self.finish_audio_recording();
+                self.recovery.clear();
+            }
         }
         let before = self.song.clone();
         let mode = self.pattern_mode.then_some(self.pattern);
@@ -418,16 +814,18 @@ impl eframe::App for Studio {
             egui::Modal::new("working".into()).show(ctx, |ui| {
                 ui.label("Processing audio and project data…");
             });
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         let held = ctx.input(|i| i.pointer.primary_down());
         if let Some(redo) = history {
             self.history.move_edit(&mut self.song, redo);
             self.clamp_selection();
+            self.edit_gen = self.edit_gen.wrapping_add(1);
             self.refresh();
         } else if self.song != before {
             self.history.record(before, held);
             self.clamp_selection();
+            self.edit_gen = self.edit_gen.wrapping_add(1);
             self.refresh();
         } else if mode != self.pattern_mode.then_some(self.pattern) {
             self.audio.set_mode(self.pattern_mode, self.pattern);
@@ -435,12 +833,77 @@ impl eframe::App for Studio {
         if !held {
             self.history.gesture = false;
         }
+        // Periodic crash-recovery autosave (off in screenshot capture mode).
+        if self.screenshot.is_none()
+            && self.edit_gen != self.autosaved_gen
+            && self.autosave_job.is_none()
+            && self.last_autosave.elapsed() >= AUTOSAVE_INTERVAL
+        {
+            let store = self.recovery.clone();
+            let snapshot = self.song.clone();
+            let rev = self.edit_gen;
+            let (tx, rx) = mpsc::channel();
+            self.autosave_job = Some(rx);
+            self.last_autosave = Instant::now();
+            std::thread::spawn(move || {
+                let _ = tx.send(store.write_snapshot(&snapshot).map(|_| rev));
+            });
+        }
+        if let Some(meta) = self.recovery_prompt.clone() {
+            let mut action = None;
+            egui::Modal::new("recovery".into()).show(ctx, |ui| {
+                ui.heading("Recover unsaved session?");
+                ui.label(format!(
+                    "Found autosave snapshot: {} BPM • {} bars • {} channels.",
+                    meta.bpm, meta.bars, meta.channels
+                ));
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    if ui.button("Recover unsaved session").clicked() {
+                        action = Some(0);
+                    }
+                    if ui.button("Discard recovery").clicked() {
+                        action = Some(1);
+                    }
+                    if ui.button("Keep for later").clicked() {
+                        action = Some(2);
+                    }
+                });
+            });
+            match action {
+                Some(0) => {
+                    match self.recovery.load_snapshot() {
+                        Ok(song) => {
+                            self.stop_transport();
+                            self.song = song;
+                            self.clamp_selection();
+                            self.refresh();
+                            self.status = "Recovered autosaved session".into();
+                        }
+                        Err(e) => {
+                            self.status = format!("Recovery failed • {e}");
+                        }
+                    }
+                    self.recovery_prompt = None;
+                }
+                Some(1) => {
+                    self.recovery.clear();
+                    self.recovery_prompt = None;
+                }
+                Some(2) => {
+                    self.recovery_prompt = None;
+                }
+                _ => {}
+            }
+        }
         if self.close_prompt {
             egui::Modal::new("close".into()).show(ctx, |ui| {
                 ui.heading("Close OxyLoops?");
                 if self.job.is_some() {
                     ui.label("Wait for the file operation to finish.");
                 } else if ui.button("Discard unsaved edits and close").clicked() {
+                    self.finish_audio_recording();
+                    self.recovery.clear();
                     self.saved = self.song.clone();
                     self.close_prompt = false;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -463,6 +926,7 @@ fn main() -> eframe::Result<()> {
     let mut audio_modal = false;
     let mut synth_mode = false;
     let mut pianoroll_lane: Option<ui::NoteLane> = None;
+    let mut opened_from_cli = false;
     let mut song = Song::default();
     while let Some(arg) = args.next() {
         if arg == "--library" {
@@ -496,6 +960,7 @@ fn main() -> eframe::Result<()> {
         } else if arg == "--screenshot" {
             screenshot = Some(PathBuf::from(args.next().expect("Missing PNG filename")))
         } else {
+            opened_from_cli = true;
             song = open(Path::new(&arg)).unwrap_or_else(|e| {
                 eprintln!("Cannot open project: {e}");
                 std::process::exit(1)
@@ -514,6 +979,9 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             ui::theme(&cc.egui_ctx);
             let mut studio = Studio::new(song, screenshot);
+            if opened_from_cli {
+                studio.recovery_prompt = None;
+            }
             studio.view = view;
             studio.browser_open = browser_open;
             studio.audio_modal = audio_modal;

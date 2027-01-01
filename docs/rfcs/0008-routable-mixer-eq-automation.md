@@ -1,5 +1,5 @@
 # RFC 0008 — Routable mixer, parametric EQ, sidechain and universal automation clips
-Draft for review
+Implemented (PR #10)
 
 ## Motivation
 Through version 6, OxyLoops ties every insert rack directly to a single channel

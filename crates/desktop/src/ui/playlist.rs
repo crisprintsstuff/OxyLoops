@@ -1,7 +1,8 @@
 use super::*;
 use oxyloops_song::{
-    AutoPoint, AutomationClip, AutomationTarget, Clip, MAX_AUTO_CLIPS, MAX_AUTO_POINTS, MAX_CLIPS,
-    MAX_FADER, MAX_PLAYLIST_TRACKS, Pattern, Song, TICKS_PER_STEP, effects,
+    AudioClip, AutoPoint, AutomationClip, AutomationTarget, Clip, MAX_AUDIO_ASSETS,
+    MAX_AUDIO_CLIPS, MAX_AUTO_CLIPS, MAX_AUTO_POINTS, MAX_CLIPS, MAX_FADER, MAX_PLAYLIST_TRACKS,
+    MAX_SONG_BARS, Pattern, Song, TICKS_PER_BAR, TICKS_PER_STEP, effects,
 };
 
 const HEAD_W: f32 = 166.;
@@ -44,6 +45,32 @@ pub(crate) enum AutoDrag {
         clip_id: u32,
         point_idx: usize,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AudioDragKind {
+    Move {
+        grab_tick_offset: isize,
+    },
+    ResizeLeft {
+        orig_start_tick: usize,
+        orig_end_tick: usize,
+        orig_offset_frames: usize,
+    },
+    ResizeRight,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AudioDrag {
+    pub(crate) clip_id: u32,
+    pub(crate) kind: AudioDragKind,
+}
+
+enum AudioAction {
+    ToggleMute(u32),
+    SetMixerTrack(u32, u32),
+    ResetGainFades(u32),
+    Delete(u32),
 }
 
 enum AutoAction {
@@ -97,6 +124,7 @@ impl Studio {
 
         let mut clip_action: Option<ClipAction> = None;
         let mut auto_action: Option<AutoAction> = None;
+        let mut audio_action: Option<AudioAction> = None;
         let mut create_auto: Option<(AutomationTarget, f32)> = None;
 
         // Toolbar row: Arrangement info, snap, zoom, loop, track, automation & clip actions.
@@ -281,11 +309,63 @@ impl Studio {
                 });
             });
 
+            let can_audio = self.song.audio_assets.len() < MAX_AUDIO_ASSETS
+                && self.song.audio_clips.len() < MAX_AUDIO_CLIPS;
+            if ui
+                .add_enabled(can_audio, Button::new("+ Audio"))
+                .on_hover_text("Import WAV audio clip (up to 180 s) onto Playlist")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("WAV audio", &["wav"])
+                    .pick_file()
+            {
+                self.import_audio_asset(path);
+            }
+
             ui.toggle_value(&mut self.automate, "Vol auto")
                 .on_hover_text("Toggle legacy bar volume curve");
 
             ui.separator();
-            if let Some(auto_id) = self.selected_auto_clip
+            if let Some(ac_id) = self.selected_audio_clip
+                && let Some(ac_idx) = self.song.audio_clips.iter().position(|c| c.id == ac_id)
+            {
+                let cur_trk = self.song.audio_clips[ac_idx].mixer_track;
+                let cur_idx = self.song.mixer_track_index(cur_trk).unwrap_or(0);
+                ComboBox::from_id_salt("audio_clip_trk")
+                    .width(58.)
+                    .selected_text(format!("T{}", cur_idx + 1))
+                    .show_ui(ui, |ui| {
+                        for (ti, t) in self.song.mixer_tracks.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    cur_trk == t.id,
+                                    format!("T{} {}", ti + 1, t.name),
+                                )
+                                .clicked()
+                            {
+                                audio_action = Some(AudioAction::SetMixerTrack(ac_id, t.id));
+                            }
+                        }
+                    });
+                ui.label("Gain");
+                ui.add(
+                    DragValue::new(&mut self.song.audio_clips[ac_idx].gain)
+                        .range(0..=MAX_FADER)
+                        .suffix("%"),
+                );
+                let muted = self.song.audio_clips[ac_idx].muted;
+                let mute_btn = if muted {
+                    accent("Muted", COLORS[4])
+                } else {
+                    Button::new("Mute")
+                };
+                if ui.add(mute_btn).clicked() {
+                    audio_action = Some(AudioAction::ToggleMute(ac_id));
+                }
+                if ui.button("Del").clicked() {
+                    audio_action = Some(AudioAction::Delete(ac_id));
+                }
+            } else if let Some(auto_id) = self.selected_auto_clip
                 && let Some(auto_idx) = self.song.auto_clips.iter().position(|c| c.id == auto_id)
             {
                 let a_muted = self.song.auto_clips[auto_idx].muted;
@@ -1484,6 +1564,287 @@ impl Studio {
                                 ap.rect_stroke(rect, 3., border, StrokeKind::Inside);
                             }
 
+                            // Render long waveform audio clips on playlist tracks.
+                            let mut audio_draw_order: Vec<AudioClip> =
+                                self.song.audio_clips.clone();
+                            audio_draw_order
+                                .sort_by_key(|a| Some(a.id) == self.selected_audio_clip);
+                            let px_per_tick = px_per_bar / TICKS_PER_BAR as f32;
+                            let snap_ticks = self.playlist_snap.max(1) * TICKS_PER_STEP;
+                            let max_song_ticks = MAX_SONG_BARS * TICKS_PER_BAR;
+                            let trk_options: Vec<(u32, String)> = self
+                                .song
+                                .mixer_tracks
+                                .iter()
+                                .enumerate()
+                                .map(|(ti, t)| (t.id, format!("T{} {}", ti + 1, t.name)))
+                                .collect();
+                            for ac in audio_draw_order {
+                                let t_muted = self
+                                    .song
+                                    .playlist_tracks
+                                    .get(ac.track)
+                                    .is_some_and(|t| t.mute);
+                                let trk_idx =
+                                    self.song.mixer_track_index(ac.mixer_track).unwrap_or(0);
+                                let base_color = COLORS[(trk_idx + 2) % 8];
+                                let tint = if !ac.muted && !t_muted {
+                                    base_color
+                                } else {
+                                    DIM
+                                };
+                                let selected = self.selected_audio_clip == Some(ac.id);
+                                let x0 = gr.left() + ac.start_tick as f32 * px_per_tick;
+                                let x1 = gr.left()
+                                    + (ac.start_tick + ac.length_ticks) as f32 * px_per_tick;
+                                let y0 = gr.top() + RULER_H + ac.track as f32 * ROW_H + 2.;
+                                let rect =
+                                    Rect::from_min_max(pos2(x0, y0), pos2(x1.max(x0 + 8.), y0 + ROW_H - 5.));
+                                let header_h = 11.;
+                                let header_rect = Rect::from_min_max(
+                                    rect.min,
+                                    pos2(rect.right(), rect.top() + header_h),
+                                );
+                                let body_rect = Rect::from_min_max(
+                                    pos2(rect.left(), rect.top() + header_h),
+                                    rect.max,
+                                );
+                                let edge_w = (rect.width() * 0.15).clamp(4., 8.);
+                                let left_resp = (rect.width() >= 18.).then(|| {
+                                    ui.interact(
+                                        Rect::from_min_max(
+                                            rect.min,
+                                            pos2(rect.left() + edge_w, rect.max.y),
+                                        ),
+                                        ui.id().with(("audio_left", ac.id)),
+                                        Sense::click_and_drag(),
+                                    )
+                                });
+                                let right_resp = (rect.width() >= 14.).then(|| {
+                                    ui.interact(
+                                        Rect::from_min_max(
+                                            pos2(rect.right() - edge_w, rect.min.y),
+                                            rect.max,
+                                        ),
+                                        ui.id().with(("audio_right", ac.id)),
+                                        Sense::click_and_drag(),
+                                    )
+                                });
+                                let resp = ui.interact(
+                                    rect,
+                                    ui.id().with(("audio_clip", ac.id)),
+                                    Sense::click_and_drag(),
+                                );
+
+                                let mut interacted = resp.hovered()
+                                    || resp.clicked()
+                                    || resp.dragged()
+                                    || resp.secondary_clicked();
+                                if let Some(lr) = &left_resp {
+                                    interacted |= lr.hovered() || lr.dragged();
+                                    if lr.drag_started() {
+                                        self.selected_audio_clip = Some(ac.id);
+                                        self.selected_clip = None;
+                                        self.selected_auto_clip = None;
+                                        self.audio_drag = Some(AudioDrag {
+                                            clip_id: ac.id,
+                                            kind: AudioDragKind::ResizeLeft {
+                                                orig_start_tick: ac.start_tick,
+                                                orig_end_tick: ac.start_tick + ac.length_ticks,
+                                                orig_offset_frames: ac.offset_frames,
+                                            },
+                                        });
+                                    } else if lr.dragged()
+                                        && let Some(pos) = lr.interact_pointer_pos()
+                                        && let Some(AudioDrag {
+                                            clip_id,
+                                            kind:
+                                                AudioDragKind::ResizeLeft {
+                                                    orig_start_tick,
+                                                    orig_end_tick,
+                                                    orig_offset_frames,
+                                                },
+                                        }) = self.audio_drag
+                                        && clip_id == ac.id
+                                    {
+                                        let raw = ((pos.x - gr.left()) / px_per_tick).max(0.);
+                                        let snapped =
+                                            ((raw / snap_ticks as f32).round() as usize) * snap_ticks;
+                                        self.song.trim_audio_clip_left_from(
+                                            ac.id,
+                                            orig_start_tick,
+                                            orig_end_tick,
+                                            orig_offset_frames,
+                                            snapped,
+                                        );
+                                    }
+                                }
+                                if let Some(rr) = &right_resp {
+                                    interacted |= rr.hovered() || rr.dragged();
+                                    if rr.drag_started() {
+                                        self.selected_audio_clip = Some(ac.id);
+                                        self.selected_clip = None;
+                                        self.selected_auto_clip = None;
+                                        self.audio_drag = Some(AudioDrag {
+                                            clip_id: ac.id,
+                                            kind: AudioDragKind::ResizeRight,
+                                        });
+                                    } else if rr.dragged()
+                                        && let Some(pos) = rr.interact_pointer_pos()
+                                        && let Some(AudioDrag {
+                                            clip_id,
+                                            kind: AudioDragKind::ResizeRight,
+                                        }) = self.audio_drag
+                                        && clip_id == ac.id
+                                    {
+                                        let raw = ((pos.x - gr.left()) / px_per_tick).max(0.);
+                                        let snapped =
+                                            ((raw / snap_ticks as f32).round() as usize) * snap_ticks;
+                                        if let Some(target) =
+                                            self.song.audio_clips.iter_mut().find(|c| c.id == ac.id)
+                                        {
+                                            let max_len = max_song_ticks.saturating_sub(target.start_tick);
+                                            target.length_ticks = snapped
+                                                .saturating_sub(target.start_tick)
+                                                .clamp(snap_ticks.min(max_len).max(1), max_len.max(1));
+                                            let end_bar =
+                                                (target.start_tick + target.length_ticks).div_ceil(TICKS_PER_BAR);
+                                            self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
+                                        }
+                                    }
+                                }
+                                if resp.clicked() || resp.drag_started() {
+                                    self.selected_audio_clip = Some(ac.id);
+                                    self.selected_clip = None;
+                                    self.selected_auto_clip = None;
+                                }
+                                if resp.drag_started()
+                                    && let Some(pos) = resp.interact_pointer_pos()
+                                {
+                                    let grab_tick = ((pos.x - gr.left()) / px_per_tick) as isize;
+                                    self.audio_drag = Some(AudioDrag {
+                                        clip_id: ac.id,
+                                        kind: AudioDragKind::Move {
+                                            grab_tick_offset: grab_tick - ac.start_tick as isize,
+                                        },
+                                    });
+                                } else if resp.dragged()
+                                    && let Some(pos) = resp.interact_pointer_pos()
+                                    && let Some(AudioDrag {
+                                        clip_id,
+                                        kind: AudioDragKind::Move { grab_tick_offset },
+                                    }) = self.audio_drag
+                                    && clip_id == ac.id
+                                {
+                                    let raw =
+                                        ((pos.x - gr.left()) / px_per_tick) as isize - grab_tick_offset;
+                                    let snapped = ((raw.max(0) as f32 / snap_ticks as f32).round()
+                                        as usize)
+                                        * snap_ticks;
+                                    let new_track = ((pos.y - gr.top() - RULER_H) / ROW_H)
+                                        .floor()
+                                        .clamp(0., self.song.playlist_tracks.len().saturating_sub(1) as f32)
+                                        as usize;
+                                    if let Some(target) =
+                                        self.song.audio_clips.iter_mut().find(|c| c.id == ac.id)
+                                    {
+                                        target.start_tick = snapped
+                                            .min(max_song_ticks.saturating_sub(target.length_ticks));
+                                        target.track = new_track;
+                                        let end_bar =
+                                            (target.start_tick + target.length_ticks).div_ceil(TICKS_PER_BAR);
+                                        self.song.bars = self.song.bars.max(end_bar.min(MAX_SONG_BARS));
+                                    }
+                                }
+                                if !ui.input(|i| i.pointer.primary_down()) {
+                                    self.audio_drag = None;
+                                }
+                                if interacted {
+                                    clip_interacted = true;
+                                }
+
+                                let ap = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+                                ap.rect_filled(rect, 3., tint.gamma_multiply(0.2));
+                                ap.rect_filled(header_rect, 3., tint.gamma_multiply(0.55));
+                                let asset_name = self
+                                    .song
+                                    .audio_asset(ac.asset_id)
+                                    .map_or("Audio", |a| a.name.as_str());
+                                ap.text(
+                                    pos2(header_rect.left() + 4., header_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    format!("{asset_name} [T{}]", trk_idx + 1),
+                                    FontId::proportional(9.5),
+                                    BG,
+                                );
+
+                                // Waveform peaks sliced by offset_frames.
+                                if let Some(asset) = self.song.audio_asset(ac.asset_id) {
+                                    let peaks = asset.overview();
+                                    let total_frames = asset.frames().max(1) as f32;
+                                    let clip_secs = ac.length_ticks as f32 * 240.
+                                        / (f32::from(self.song.bpm.max(40)) * TICKS_PER_BAR as f32);
+                                    let visible_frames = clip_secs * asset.rate as f32;
+                                    let start_frac = (ac.offset_frames as f32 / total_frames).clamp(0., 1.);
+                                    let end_frac =
+                                        ((ac.offset_frames as f32 + visible_frames) / total_frames)
+                                            .clamp(start_frac, 1.);
+                                    if !peaks.is_empty() && body_rect.width() > 2. {
+                                        let cols = (body_rect.width() as usize).clamp(1, 220);
+                                        let mid_y = body_rect.center().y;
+                                        let half_h = (body_rect.height() * 0.44).max(1.);
+                                        for col in 0..cols {
+                                            let u = col as f32 / cols as f32;
+                                            let frac = start_frac + u * (end_frac - start_frac);
+                                            let idx = ((frac * peaks.len() as f32) as usize)
+                                                .min(peaks.len() - 1);
+                                            let [lo, hi] = peaks[idx];
+                                            let x = body_rect.left()
+                                                + u * body_rect.width();
+                                            ap.vline(
+                                                x,
+                                                (mid_y - hi * half_h)..=(mid_y - lo * half_h),
+                                                Stroke::new(1., tint.gamma_multiply(0.9)),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                resp.context_menu(|ui| {
+                                    if ui
+                                        .button(if ac.muted { "Unmute" } else { "Mute" })
+                                        .clicked()
+                                    {
+                                        audio_action = Some(AudioAction::ToggleMute(ac.id));
+                                        ui.close_menu();
+                                    }
+                                    ui.menu_button("Mixer track", |ui| {
+                                        for (tid, label) in &trk_options {
+                                            if ui.selectable_label(ac.mixer_track == *tid, label).clicked() {
+                                                audio_action =
+                                                    Some(AudioAction::SetMixerTrack(ac.id, *tid));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    if ui.button("Reset gain & fades").clicked() {
+                                        audio_action = Some(AudioAction::ResetGainFades(ac.id));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        audio_action = Some(AudioAction::Delete(ac.id));
+                                        ui.close_menu();
+                                    }
+                                });
+
+                                let border = if selected {
+                                    Stroke::new(1.5, LIME)
+                                } else {
+                                    Stroke::new(1., tint.gamma_multiply(0.6))
+                                };
+                                ap.rect_stroke(rect, 3., border, StrokeKind::Inside);
+                            }
+
                             if !clip_interacted && let Some(hit) = clicked_bg {
                                 insert_clip = Some(hit);
                             }
@@ -1678,6 +2039,33 @@ impl Studio {
                     self.song.remove_auto_clip(id);
                     if self.selected_auto_clip == Some(id) {
                         self.selected_auto_clip = None;
+                    }
+                }
+            }
+        }
+        if let Some(action) = audio_action {
+            match action {
+                AudioAction::ToggleMute(id) => {
+                    if let Some(ac) = self.song.audio_clips.iter_mut().find(|c| c.id == id) {
+                        ac.muted = !ac.muted;
+                    }
+                }
+                AudioAction::SetMixerTrack(id, trk_id) => {
+                    if let Some(ac) = self.song.audio_clips.iter_mut().find(|c| c.id == id) {
+                        ac.mixer_track = trk_id;
+                    }
+                }
+                AudioAction::ResetGainFades(id) => {
+                    if let Some(ac) = self.song.audio_clips.iter_mut().find(|c| c.id == id) {
+                        ac.gain = 100;
+                        ac.fade_in_ms = 0;
+                        ac.fade_out_ms = 0;
+                    }
+                }
+                AudioAction::Delete(id) => {
+                    self.song.remove_audio_clip(id);
+                    if self.selected_audio_clip == Some(id) {
+                        self.selected_audio_clip = None;
                     }
                 }
             }

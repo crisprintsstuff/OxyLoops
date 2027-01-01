@@ -58,14 +58,18 @@ has been exercised so far.
    edits the selected channel in Song mode directly beneath the playlist at
    matching zoom and scroll. Drag near a bar boundary to set a percentage of
    the channel level. The line interpolates between points.
-5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save as** creates a new
-   version 7 JSON file (routable `mixer_tracks`, sends/sidechain, dB faders,
-   7-band parametric EQ, universal `auto_clips`, `192` ticks/bar, MIDI
-   `0..=127`, per-note pan/slide, choke groups, DAHDSR envelopes and 3-Osc
-   Synth patches). **Open** reads v1 browser and v2–v6 desktop files. The
-   browser only reads version 1. Use a fresh filename for each save or export.
-   There is no autosave. **Export song WAV** renders all active bars as 48 kHz
-   16-bit stereo, even while auditioning a pattern.
+5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save** writes either a
+   version 8 JSON file (long `audio_assets`/`audio_clips`, `midi_mappings`,
+   routable `mixer_tracks`, sends/sidechain, dB faders, 7-band parametric EQ,
+   universal `auto_clips`, `192` ticks/bar, MIDI `0..=127`, per-note pan/slide,
+   choke groups, DAHDSR envelopes and 3-Osc Synth patches) or a self-contained
+   **`.oxyloops.zip` project bundle** (WAV entries + base64-free `project.json`).
+   **Open…** reads v1 browser files, v2–v7 desktop JSON, and `.oxyloops.zip`
+   bundles. The browser only reads version 1. Use a fresh filename for each save
+   or export. Background **autosave** writes a private crash-recovery bundle
+   every 30 s after edits (cleared on save or clean exit). **Export** renders
+   all active bars to **Master WAV**, **Mixer Stems (.zip)**, **Mixer Stems
+   (folder)**, or a **MIDI file (.mid)** without overwriting existing files.
 
 ## Sample library
 
@@ -195,6 +199,35 @@ you can play live while stopped or during playback:
   octave `Q 2 W 3 E R 5 T 6 Y 7 U`.
 - **Drums in Step mode**: `Z X C V B N`.
 
+## Audio clips, recording, MIDI and bundles (v8)
+
+- **Long waveform audio clips**: Click **+ Audio** in the **Arrangement**
+  toolbar (or drop a WAV longer than 10 s onto the window) to import mono or
+  stereo WAV files up to **180 s** (`64 MiB`). Clips run on the straight grid
+  (`swing = 0`), route to any mixer track (`T#`) before inserts/faders/sends,
+  and support drag-to-move, right-edge resize, phase-preserving left-edge trim,
+  gain/mute controls, and automatic asset cleanup on delete.
+- **Audio recording & metronome**: Choose **Input** inside **Audio** settings
+  to monitor the input peak meter through a wait-free ring buffer (`InputRing`,
+  zero callback allocations). Arm **Rec** in **Audio** mode and press **Play**
+  to record a take straight onto the Playlist. Toggle **Click** for a live-only
+  metronome click (`1200 Hz` downbeat, `800 Hz` beats 2–4) excluded from
+  offline WAV and stem exports.
+- **MIDI I/O, `.mid` files & CC learn**: Open **Audio** settings to pick MIDI
+  input/output ports, filter channel (`Omni` or `1–16`), toggle **Thru** and
+  **Quantize rec**, and bind hardware knobs via **+ Learn CC**. Arm **Rec** in
+  **Notes** mode to record live notes from MIDI or the typing keyboard. Use the
+  Piano Roll **MIDI** menu (or top-bar **Export**) to import/export
+  Standard MIDI Files (Format 0/1 `.mid`). MIDI port choices remain
+  session-only; CC mappings save inside version 8 projects.
+- **Bundles, stems & CI**: Save portable `.oxyloops.zip` archives (strictly
+  sandboxed with CRC-32 checks and bounded inflation) and export post-fader
+  mixer stems plus `00-master.wav`. GitHub Actions (`.github/workflows/ci.yml`)
+  runs `fmt`/`clippy`, Linux/Windows/macOS tests and release builds, web
+  Playwright checks, and headless desktop screenshots + `render_timing` smoke
+  runs. Local verification here ran on **Linux x86-64** only; physical speaker,
+  microphone, and USB MIDI testing remain tracked in RFC 0009.
+
 ## Browser prototype
 
 Open the built `dist/OxyLoops.html` in a desktop browser with WebAssembly,
@@ -233,4 +266,5 @@ See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arra
 [library and effects](docs/rfcs/0004-library-effects.md), [real-time engine](docs/rfcs/0005-realtime-engine.md),
 [dynamic rack and playlist](docs/rfcs/0006-dynamic-rack-playlist.md),
 [instruments and v6 projects](docs/rfcs/0007-piano-roll-sampler-synth.md),
-[routable mixer, EQ and automation](docs/rfcs/0008-routable-mixer-eq-automation.md) and [contribution guide](CONTRIBUTING.md).
+[routable mixer, EQ and automation](docs/rfcs/0008-routable-mixer-eq-automation.md),
+[MIDI, recording, bundles and CI](docs/rfcs/0009-midi-recording-bundles-ci.md) and [contribution guide](CONTRIBUTING.md).

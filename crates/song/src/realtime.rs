@@ -1,8 +1,8 @@
 //! Allocation-free block renderer sharing synthesis and insert DSP with offline export.
 use crate::{
-    AutomationTarget, Channel, Clip, Generator, Levels, MASTER_METER, MAX_CHANNELS,
-    MAX_MIXER_TRACKS, MAX_PATTERNS, MAX_PITCH, MAX_SENDS, Note, ROOT_PITCH, Song, TICKS_PER_BAR,
-    TICKS_PER_STEP, ZERO_LEVELS, auto_cutoff_hz, auto_res_value,
+    AutomationTarget, Channel, Clip, Generator, Levels, MASTER_METER, MAX_AUDIO_CLIPS,
+    MAX_CHANNELS, MAX_MIXER_TRACKS, MAX_PATTERNS, MAX_PITCH, MAX_SENDS, Note, ROOT_PITCH, Song,
+    TICKS_PER_BAR, TICKS_PER_STEP, ZERO_LEVELS, auto_cutoff_hz, auto_res_value,
     effects::{Chain, ChainState, DelayState, EffectKind, MAX_SLOTS, ReverbState},
     fader_to_gain, normalized_to_fader_gain, pan_gains_f32,
     synth::{CHOKE_FADE_FRAMES, EnvelopeState, SynthVoice, pan_gains},
@@ -46,6 +46,8 @@ pub struct RoutingTable {
     ch_has_auto_pan: [bool; MAX_CHANNELS],
     ch_has_synth_auto: [bool; MAX_CHANNELS],
     has_master_auto: bool,
+    audio_clips: [(usize, usize, usize); MAX_AUDIO_CLIPS],
+    audio_clip_len: usize,
 }
 
 impl RoutingTable {
@@ -145,6 +147,26 @@ impl RoutingTable {
             .iter()
             .any(|c| !c.muted && c.target == AutomationTarget::MasterLevel);
 
+        let mut audio_clips = [(0usize, 0usize, 0usize); MAX_AUDIO_CLIPS];
+        let mut audio_clip_len = 0usize;
+        for (ac_idx, ac) in song.audio_clips.iter().enumerate() {
+            if audio_clip_len >= MAX_AUDIO_CLIPS {
+                break;
+            }
+            if !ac.muted
+                && ac.gain > 0
+                && ac.track < song.playlist_tracks.len()
+                && !song.playlist_tracks[ac.track].mute
+                && let (Some(asset_idx), Some(trk_idx)) = (
+                    song.audio_asset_index(ac.asset_id),
+                    song.mixer_track_index(ac.mixer_track),
+                )
+            {
+                audio_clips[audio_clip_len] = (ac_idx, asset_idx, trk_idx);
+                audio_clip_len += 1;
+            }
+        }
+
         Self {
             track_order,
             track_order_len,
@@ -160,6 +182,8 @@ impl RoutingTable {
             ch_has_auto_pan,
             ch_has_synth_auto,
             has_master_auto,
+            audio_clips,
+            audio_clip_len,
         }
     }
 }
@@ -192,6 +216,7 @@ pub enum Command {
         pitch: u8,
         velocity: u8,
     },
+    SetMetronome(bool),
 }
 
 impl Command {
@@ -235,6 +260,7 @@ impl Command {
             } => {
                 10 | (u64::from(lane) << 8) | (u64::from(pitch) << 16) | (u64::from(velocity) << 24)
             }
+            Self::SetMetronome(on) => 11 | (u64::from(on) << 8),
         }
     }
 
@@ -279,6 +305,7 @@ impl Command {
                     velocity: b3,
                 })
             }
+            11 if b1 <= 1 => Some(Self::SetMetronome(b1 != 0)),
             _ => None,
         }
     }
@@ -779,6 +806,11 @@ pub struct LiveEngine {
     mix_buf: [[f32; 2]; BLOCK],
     dry_sample: Option<crate::Sample>,
     dry_voice: Option<DrySource>,
+    metronome: bool,
+    metro_phase: f32,
+    metro_env: f32,
+    metro_freq: f32,
+    metro_delay: usize,
 }
 
 impl LiveEngine {
@@ -842,6 +874,11 @@ impl LiveEngine {
             mix_buf: [[0.; 2]; BLOCK],
             dry_sample: None,
             dry_voice: None,
+            metronome: false,
+            metro_phase: 0.,
+            metro_env: 0.,
+            metro_freq: 800.,
+            metro_delay: 0,
         }
     }
 
@@ -1070,6 +1107,8 @@ impl LiveEngine {
             Command::Stop => {
                 self.playing = false;
                 self.cursor = 0;
+                self.metro_env = 0.;
+                self.metro_delay = 0;
                 self.sync_tick_cursor();
                 for slot in &mut self.voices {
                     if slot
@@ -1213,6 +1252,13 @@ impl LiveEngine {
                         origin: VoiceOrigin::Live { pitch },
                         kind,
                     });
+                }
+            }
+            Command::SetMetronome(on) => {
+                self.metronome = on;
+                if !on {
+                    self.metro_env = 0.;
+                    self.metro_delay = 0;
                 }
             }
         }
@@ -1421,6 +1467,12 @@ impl LiveEngine {
                 while self.next_tick < TICKS_PER_BAR && in_bar >= self.tick_onsets[self.next_tick] {
                     let tick = self.next_tick;
                     self.next_tick += 1;
+                    if self.metronome && tick.is_multiple_of(TICKS_PER_BAR / 4) {
+                        self.metro_delay = f;
+                        self.metro_env = 0.25;
+                        self.metro_phase = 0.;
+                        self.metro_freq = if tick == 0 { 1200. } else { 800. };
+                    }
                     self.trigger_tick(bar, tick, f);
                 }
                 self.cursor = (self.cursor + 1) % loop_len;
@@ -1574,6 +1626,42 @@ impl LiveEngine {
                 dst[1] += self.lane_buf[j][1] * env * cur[1];
             }
             self.ch_gains[ch_slot] = cur;
+        }
+
+        if self.playing && !self.pattern_mode && self.routing.audio_clip_len > 0 {
+            let song_len = bar_frames * self.song.bars;
+            for r_i in 0..self.routing.audio_clip_len {
+                let (ac_idx, asset_idx, trk_idx) = self.routing.audio_clips[r_i];
+                if ac_idx >= self.song.audio_clips.len()
+                    || asset_idx >= self.song.audio_assets.len()
+                    || trk_idx >= trk_count
+                {
+                    continue;
+                }
+                let ac = &self.song.audio_clips[ac_idx];
+                let asset = &self.song.audio_assets[asset_idx];
+                let clip_start = tick_frame(bar_frames, 0, ac.start_tick);
+                let clip_end =
+                    tick_frame(bar_frames, 0, ac.start_tick + ac.length_ticks).min(song_len);
+                if clip_end <= clip_start {
+                    continue;
+                }
+                let total_frames = clip_end - clip_start;
+                let dst_trk = &mut self.track_bufs[trk_idx][..n];
+                for (j, dst) in dst_trk.iter_mut().enumerate().take(n) {
+                    let abs_frame = loop_start + ((start_abs - loop_start) + j) % loop_len;
+                    if abs_frame >= clip_start && abs_frame < clip_end {
+                        let s = crate::audio_clip_frame(
+                            asset,
+                            ac,
+                            abs_frame - clip_start,
+                            total_frames,
+                        );
+                        dst[0] += s[0];
+                        dst[1] += s[1];
+                    }
+                }
+            }
         }
 
         // Step 2: process mixer tracks in topological order (inserts, faders, sends, meters, master sum).
@@ -1812,6 +1900,26 @@ impl LiveEngine {
             if active {
                 self.dry_voice = Some(dry);
             }
+        }
+
+        if self.playing && self.metro_env > 1e-4 {
+            let phase_step = std::f32::consts::TAU * self.metro_freq / RATE as f32;
+            let delay = self.metro_delay.min(out.len());
+            for dst in &mut out[delay..] {
+                let s = self.metro_phase.sin() * self.metro_env;
+                dst[0] = (dst[0] + s).clamp(-1., 1.);
+                dst[1] = (dst[1] + s).clamp(-1., 1.);
+                self.metro_phase += phase_step;
+                if self.metro_phase >= std::f32::consts::TAU {
+                    self.metro_phase -= std::f32::consts::TAU;
+                }
+                self.metro_env *= 0.996;
+                if self.metro_env <= 1e-4 {
+                    self.metro_env = 0.;
+                    break;
+                }
+            }
+            self.metro_delay = self.metro_delay.saturating_sub(out.len());
         }
 
         meters

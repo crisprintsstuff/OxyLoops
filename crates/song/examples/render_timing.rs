@@ -190,6 +190,32 @@ fn main() {
         song.add_auto_clip(oxyloops_song::AutomationTarget::MasterLevel, 6, 0, 64, 0.8);
     }
 
+    if args.iter().any(|arg| arg == "--audio-clips") {
+        let rate = oxyloops_engine::RATE as u32;
+        let frames_16s = rate as usize * 16;
+        let mut pcm_a = Vec::with_capacity(frames_16s * 2);
+        let mut pcm_b = Vec::with_capacity(frames_16s * 2);
+        for i in 0..frames_16s {
+            let t = i as f32 / rate as f32;
+            let s1 = (t * 220. * std::f32::consts::TAU).sin() * 0.25;
+            let s2 = (t * 330. * std::f32::consts::TAU).sin() * 0.20;
+            pcm_a.push((s1 * 32767.) as i16);
+            pcm_a.push((-s1 * 32767.) as i16);
+            pcm_b.push((s2 * 32767.) as i16);
+            pcm_b.push((s2 * 0.7 * 32767.) as i16);
+        }
+        let asset_a =
+            oxyloops_song::AudioAsset::from_pcm_i16(0, "Synth Stem A".into(), rate, 2, pcm_a)
+                .unwrap();
+        let asset_b =
+            oxyloops_song::AudioAsset::from_pcm_i16(0, "Synth Stem B".into(), rate, 2, pcm_b)
+                .unwrap();
+        let trk_a = song.mixer_tracks[6].id;
+        let trk_b = song.mixer_tracks[7].id;
+        song.add_audio_asset_and_clip(asset_a, 6, trk_a, 0);
+        song.add_audio_asset_and_clip(asset_b, 7, trk_b, 192);
+    }
+
     for bars in [1, 8, 32] {
         song.bars = bars;
         song.validate().unwrap();
