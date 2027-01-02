@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod audio;
 mod library;
 mod midi;
@@ -965,7 +970,31 @@ impl eframe::App for Studio {
     }
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../../packaging/icons/oxyloops-64.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let rgba = buf[..info.buffer_size()].to_vec();
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("OxyLoops {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     let mut screenshot = None;
     let mut view = View::Arrange;
@@ -1027,10 +1056,14 @@ fn main() -> eframe::Result<()> {
             });
         }
     }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280., 860.])
+        .with_min_inner_size([940., 680.]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280., 860.])
-            .with_min_inner_size([940., 680.]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -1229,5 +1262,13 @@ mod tests {
         write_new(&path, &Song::default().save()).unwrap();
         assert!(write_new(&path, b"oops").is_err());
         assert_eq!(open(&path).unwrap(), Song::default());
+    }
+    #[test]
+    fn window_icon_and_version_match_release() {
+        let icon = load_window_icon().expect("embedded 64x64 RGBA window icon");
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.1");
     }
 }

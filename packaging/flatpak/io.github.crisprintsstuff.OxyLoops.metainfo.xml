@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component type="desktop-application">
+  <id>io.github.crisprintsstuff.OxyLoops</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>OxyLoops</name>
+  <summary>Clean-room pattern sequencer, sampler, synth, and mixer</summary>
+  <developer id="io.github.crisprintsstuff">
+    <name>The OxyLoops Contributors</name>
+  </developer>
+  <description>
+    <p>
+      OxyLoops is a clean-room digital audio workstation written in safe Rust.
+      Build beats and melodies with a dynamic channel rack, variable-length
+      patterns, a 128-note piano roll, a routable 32-track mixer with inserts
+      and automation, long audio clips, MIDI I/O, beat slicing, WSOLA
+      time-stretching, and an out-of-process plugin bridge.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.crisprintsstuff.OxyLoops.desktop</launchable>
+  <url type="homepage">https://github.com/crisprintsstuff/OxyLoops</url>
+  <url type="bugtracker">https://github.com/crisprintsstuff/OxyLoops/issues</url>
+  <url type="vcs-browser">https://github.com/crisprintsstuff/OxyLoops</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.0.1" date="2027-01-01" type="stable">
+      <description>
+        <p>First packaged release of OxyLoops (v9 project schema, out-of-process plugin bridge, beat slicer, WSOLA time-stretching, routable mixer, MIDI I/O, audio recording, and portable bundles).</p>
+      </description>
+    </release>
+  </releases>
+</component>

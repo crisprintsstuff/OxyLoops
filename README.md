@@ -293,3 +293,15 @@ See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arra
 [routable mixer, EQ and automation](docs/rfcs/0008-routable-mixer-eq-automation.md),
 [MIDI, recording, bundles and CI](docs/rfcs/0009-midi-recording-bundles-ci.md),
 [plugin bridge, slicer and WSOLA stretch](docs/rfcs/0010-plugin-bridge-slicer-stretch.md) and [contribution guide](CONTRIBUTING.md).
+
+## Releases and licensing
+
+Prebuilt packages for published tags (`Windows` setup EXE & portable ZIP,
+universal `macOS` DMG, `Linux` portable tarball & Flatpak, standalone browser
+HTML, and `SHA256SUMS.txt`) are produced by `.github/workflows/release.yml`.
+Query the installed binary version with `oxyloops --version` (or
+`oxyloops-plugin-worker --version`).
+
+OxyLoops is dual-licensed under the [MIT License](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), matching the rest of the Oxy suite.
+Bundled UI font notices are recorded in [LICENSE-FONTS](LICENSE-FONTS).

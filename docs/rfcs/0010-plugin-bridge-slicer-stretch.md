@@ -1,5 +1,5 @@
 # RFC 0010 — Out-of-process plugin bridge, beat slicer and WSOLA time-stretching
-Draft for review
+Implemented (PR #12)
 
 ## Motivation
 Through version 8, OxyLoops provides built-in instruments, a routable 32-track

@@ -1,6 +1,6 @@
 # OxyLoops roadmap
 
-Last updated 2027-01-01. MIDI I/O, audio recording, long audio clips, ZIP project bundles, stem export, autosave/recovery and cross-platform CI merged (PR #11). Out-of-process plugin bridge, beat slicer and WSOLA time-stretching (RFC 0010) under review.
+Last updated 2027-01-01. Out-of-process plugin bridge, beat slicer and WSOLA time-stretching merged (PR #12). `v0.0.1` release packaging, dual `MIT OR Apache-2.0` licensing, and release workflow under review.
 
 ## Usable today
 
@@ -28,6 +28,6 @@ Last updated 2027-01-01. MIDI I/O, audio recording, long audio clips, ZIP projec
 
 - [ ] **RFC 0009 physical QA**: Maintainer hardware listening, microphone recording, physical USB MIDI controller, and Windows/macOS interactive dialog verification (checklist in `docs/rfcs/0009-midi-recording-bundles-ci.md`)
 - [ ] **RFC 0010 physical / external-plugin QA**: WSOLA & beat-slicer listening tests, compiling/testing `extras/clap-bridge/` against real third-party CLAP 1.2 plugins, and interactive OS plugin folder/helper dialogs (checklist in `docs/rfcs/0010-plugin-bridge-slicer-stretch.md`)
-- [ ] **`v0.0.1` release PR**: Add suite-matching Apache-2.0 license, set workspace version `0.0.1`, add release notes/workflow matching `OxyBrush`/`OxyBrush-Beta`/`OxyStudio`
+- [ ] **`v0.0.1` release tag**: After the `v0.0.1` release PR merges, maintainer tags and publishes `v0.0.1` to attach verified release packages via `.github/workflows/release.yml`
 
 Third-party project compatibility would need a separate clean-room proposal.
