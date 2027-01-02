@@ -62,15 +62,16 @@ fn main() {
 
     if args.iter().any(|arg| arg == "--effects") {
         // Keep the 4 classic inserts (Eq, Compressor, Reverb, Delay) for direct PR #9 comparison.
+        let defaults = Effect::defaults();
         let classic = [
             Effect::Eq {
                 low: 3,
                 mid: -2,
                 high: 1,
             },
-            Effect::DEFAULTS[2],
-            Effect::DEFAULTS[5],
-            Effect::DEFAULTS[6],
+            defaults[2].clone(),
+            defaults[5].clone(),
+            defaults[6].clone(),
         ];
         song.master_inserts.slots = classic
             .into_iter()
@@ -124,7 +125,7 @@ fn main() {
         song.mixer_tracks[rev_bus].inserts.slots = vec![
             Insert {
                 bypass: false,
-                effect: Effect::DEFAULTS[5],
+                effect: Effect::defaults()[5].clone(),
             },
             Insert {
                 bypass: false,
@@ -214,6 +215,63 @@ fn main() {
         let trk_b = song.mixer_tracks[7].id;
         song.add_audio_asset_and_clip(asset_a, 6, trk_a, 0);
         song.add_audio_asset_and_clip(asset_b, 7, trk_b, 192);
+    }
+
+    if args.iter().any(|arg| arg == "--slicer") {
+        let rate = oxyloops_engine::RATE as u32;
+        let frames_1s = rate as usize;
+        let mut pcm = vec![0i16; frames_1s];
+        for hit in 0..4 {
+            let start = hit * (frames_1s / 4);
+            for i in 0..6000 {
+                let t = i as f32 / rate as f32;
+                let env = (-t * 28.).exp();
+                let s = ((t * 170. * std::f32::consts::TAU).sin() * 0.7
+                    + (t * 880. * std::f32::consts::TAU).sin() * 0.3)
+                    * env;
+                pcm[start + i] = (s * 29_000.) as i16;
+            }
+        }
+        let sample = oxyloops_song::Sample::from_pcm_i16("break.wav".into(), rate, 1, pcm).unwrap();
+        let ch_idx = song.add_sample_channel(sample).unwrap();
+        song.auto_slice_channel(ch_idx);
+        song.dump_slicer_to_pattern(ch_idx, 0, 1);
+    }
+
+    if args.iter().any(|arg| arg == "--stretch") {
+        let rate = oxyloops_engine::RATE as u32;
+        let frames_4s = rate as usize * 4;
+        let mut pcm_a = Vec::with_capacity(frames_4s * 2);
+        let mut pcm_b = Vec::with_capacity(frames_4s * 2);
+        for i in 0..frames_4s {
+            let t = i as f32 / rate as f32;
+            let s1 = (t * 220. * std::f32::consts::TAU).sin() * 0.25;
+            let s2 = (t * 330. * std::f32::consts::TAU).sin() * 0.20;
+            pcm_a.push((s1 * 32767.) as i16);
+            pcm_a.push((-s1 * 32767.) as i16);
+            pcm_b.push((s2 * 32767.) as i16);
+            pcm_b.push((s2 * 0.7 * 32767.) as i16);
+        }
+        let asset_a =
+            oxyloops_song::AudioAsset::from_pcm_i16(0, "Stretch A".into(), rate, 2, pcm_a).unwrap();
+        let asset_b =
+            oxyloops_song::AudioAsset::from_pcm_i16(0, "Stretch B".into(), rate, 2, pcm_b).unwrap();
+        let trk_a = song.mixer_tracks[6].id;
+        let trk_b = song.mixer_tracks[7].id;
+        if let Some(id_a) = song.add_audio_asset_and_clip(asset_a, 6, trk_a, 0)
+            && let Some(ac) = song.audio_clips.iter_mut().find(|c| c.id == id_a)
+        {
+            ac.stretch_mode = oxyloops_song::StretchMode::Stretch;
+            ac.stretch_ratio = 1.25;
+            ac.pitch_semitones = 3;
+        }
+        if let Some(id_b) = song.add_audio_asset_and_clip(asset_b, 7, trk_b, 192)
+            && let Some(ac) = song.audio_clips.iter_mut().find(|c| c.id == id_b)
+        {
+            ac.stretch_mode = oxyloops_song::StretchMode::Stretch;
+            ac.stretch_ratio = 1.25;
+            ac.pitch_semitones = -2;
+        }
     }
 
     for bars in [1, 8, 32] {

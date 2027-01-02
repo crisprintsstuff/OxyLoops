@@ -337,10 +337,12 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
     shared: Arc<StreamShared>,
     initial_song: Song,
     initial_mode: (bool, usize),
+    plugin_bridge: Option<Arc<oxyloops_song::plugin::PluginRtBridge>>,
 ) -> Result<Stream, cpal::BuildStreamError> {
     let channels = config.channels as usize;
     let device_rate = config.sample_rate.0;
     let mut engine = LiveEngine::new(initial_song);
+    engine.set_plugin_bridge(plugin_bridge);
     engine.apply_command(Command::SetMode {
         pattern_mode: initial_mode.0,
         pattern_index: initial_mode.1.min(MAX_PATTERNS - 1) as u8,
@@ -500,6 +502,7 @@ fn open_session(
     config: &AudioConfig,
     initial_song: &Song,
     initial_mode: (bool, usize),
+    plugin_bridge: Option<Arc<oxyloops_song::plugin::PluginRtBridge>>,
 ) -> Result<StreamSession, String> {
     let (device, device_name) = select_device(config.device.as_deref())?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
@@ -522,6 +525,7 @@ fn open_session(
             shared.clone(),
             initial_song.clone(),
             initial_mode,
+            plugin_bridge.clone(),
         ),
         SampleFormat::I16 => build_stream::<i16>(
             &device,
@@ -529,6 +533,7 @@ fn open_session(
             shared.clone(),
             initial_song.clone(),
             initial_mode,
+            plugin_bridge.clone(),
         ),
         SampleFormat::U16 => build_stream::<u16>(
             &device,
@@ -536,6 +541,7 @@ fn open_session(
             shared.clone(),
             initial_song.clone(),
             initial_mode,
+            plugin_bridge.clone(),
         ),
         SampleFormat::I32 => build_stream::<i32>(
             &device,
@@ -543,6 +549,7 @@ fn open_session(
             shared.clone(),
             initial_song.clone(),
             initial_mode,
+            plugin_bridge.clone(),
         ),
         other => Err(cpal::BuildStreamError::BackendSpecific {
             err: cpal::BackendSpecificError {
@@ -879,6 +886,7 @@ pub struct Audio {
     session: Option<StreamSession>,
     input: Option<InputSession>,
     config: AudioConfig,
+    plugin_bridge: Option<Arc<oxyloops_song::plugin::PluginRtBridge>>,
 }
 
 impl Audio {
@@ -914,15 +922,25 @@ impl Audio {
         out
     }
 
+    #[cfg(test)]
     pub fn new(enabled: bool, initial_song: &Song) -> Self {
+        Self::new_with_bridge(enabled, initial_song, None)
+    }
+
+    pub fn new_with_bridge(
+        enabled: bool,
+        initial_song: &Song,
+        plugin_bridge: Option<Arc<oxyloops_song::plugin::PluginRtBridge>>,
+    ) -> Self {
         let config = AudioConfig::default();
         let session = enabled
-            .then(|| open_session(&config, initial_song, (false, 0)).ok())
+            .then(|| open_session(&config, initial_song, (false, 0), plugin_bridge.clone()).ok())
             .flatten();
         Self {
             session,
             input: None,
             config,
+            plugin_bridge,
         }
     }
 
@@ -935,7 +953,7 @@ impl Audio {
         let old = self.session.take();
         drop(old);
         let mode = (bank.is_some(), bank.unwrap_or(0));
-        let session = open_session(&config, song, mode)?;
+        let session = open_session(&config, song, mode, self.plugin_bridge.clone())?;
         self.config = config;
         self.session = Some(session);
         Ok(())

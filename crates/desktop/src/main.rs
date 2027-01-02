@@ -1,6 +1,7 @@
 mod audio;
 mod library;
 mod midi;
+mod plugin_host;
 mod recovery;
 mod ui;
 use audio::Audio;
@@ -203,10 +204,15 @@ struct Studio {
     held_keys: HashMap<egui::Key, (usize, u8)>,
     audio: Audio,
     audio_modal: bool,
+    settings_tab: ui::SettingsTab,
     audio_config: audio::AudioConfig,
     audio_devices: Vec<audio::DeviceInfo>,
     input_devices: Vec<audio::DeviceInfo>,
     audio_notice: String,
+    plugin_host: plugin_host::PluginHost,
+    slicer_mode: bool,
+    selected_slice: usize,
+    slice_drag: Option<usize>,
     midi: midi::MidiHost,
     midi_config: midi::MidiConfig,
     midi_inputs: Vec<String>,
@@ -240,7 +246,9 @@ struct Studio {
 impl Studio {
     fn new(song: Song, screenshot: Option<PathBuf>) -> Self {
         let live = screenshot.is_none();
-        let audio = Audio::new(live, &song);
+        let plugin_host = plugin_host::PluginHost::new(live);
+        let audio = Audio::new_with_bridge(live, &song, Some(plugin_host.rt_bridge()));
+        plugin_host.sync_song(&song);
         let audio_devices = if live {
             Audio::list_devices()
         } else {
@@ -261,10 +269,15 @@ impl Studio {
             song,
             audio,
             audio_modal: false,
+            settings_tab: ui::SettingsTab::AudioMidi,
             audio_config: audio::AudioConfig::default(),
             audio_devices,
             input_devices,
             audio_notice: String::new(),
+            plugin_host,
+            slicer_mode: false,
+            selected_slice: 0,
+            slice_drag: None,
             midi,
             midi_config: midi::MidiConfig::default(),
             midi_inputs,
@@ -381,6 +394,7 @@ impl Studio {
         self.selected_notes.retain(|k| live_keys.contains(k));
     }
     fn refresh(&self) {
+        self.plugin_host.sync_song(&self.song);
         self.audio
             .refresh(&self.song, self.pattern_mode.then_some(self.pattern))
     }
@@ -563,6 +577,8 @@ impl Studio {
                 self.selected_audio_clip = None;
                 self.audio_drag = None;
                 self.eq_band = 2;
+                self.selected_slice = 0;
+                self.slice_drag = None;
                 self.ruler_drag_bar = None;
                 self.selected_notes.clear();
                 self.pr_drag = None;
@@ -578,6 +594,10 @@ impl Studio {
                 self.channel = channel.min(self.song.channels.len().saturating_sub(1));
                 self.view = View::Sampler;
                 self.song.channels[self.channel].sample = Some(sample);
+                self.song.channels[self.channel].slicer.slices.clear();
+                self.song.channels[self.channel].slicer.enabled = false;
+                self.selected_slice = 0;
+                self.slice_drag = None;
                 "Sample loaded. Project saves include the complete recording.".into()
             }
             Ok(Finished::ImportedAsset(asset)) => {
@@ -645,7 +665,17 @@ impl Studio {
         let song = self.song.clone();
         self.background(move || {
             if wav {
-                write_new(&path, &oxyloops_engine::stereo_wav(&song.render(None)))
+                let samples = if song.has_active_plugins() {
+                    if let Some(bin) = plugin_host::find_worker_binary() {
+                        let mut session = plugin_host::OfflinePluginSession::open(&bin)?;
+                        song.render_stereo_with_plugins(None, Some(&mut session))
+                    } else {
+                        song.render(None)
+                    }
+                } else {
+                    song.render(None)
+                };
+                write_new(&path, &oxyloops_engine::stereo_wav(&samples))
                     .map_err(|e| e.to_string())?;
                 Ok(Finished::Exported("Exported stereo WAV".into()))
             } else {
@@ -693,7 +723,16 @@ impl Studio {
         }
         let song = self.song.clone();
         self.background(move || {
-            let stems = song.render_stems(true);
+            let stems = if song.has_active_plugins() {
+                if let Some(bin) = plugin_host::find_worker_binary() {
+                    let mut session = plugin_host::OfflinePluginSession::open(&bin)?;
+                    song.render_stems_with_plugins(true, Some(&mut session))
+                } else {
+                    song.render_stems(true)
+                }
+            } else {
+                song.render_stems(true)
+            };
             let bytes = bundle::write_stems_zip(&stems)?;
             write_new(&path, &bytes).map_err(|e| e.to_string())?;
             Ok(Finished::Exported(format!(
@@ -708,7 +747,16 @@ impl Studio {
         };
         let song = self.song.clone();
         self.background(move || {
-            let stems = song.render_stems(true);
+            let stems = if song.has_active_plugins() {
+                if let Some(bin) = plugin_host::find_worker_binary() {
+                    let mut session = plugin_host::OfflinePluginSession::open(&bin)?;
+                    song.render_stems_with_plugins(true, Some(&mut session))
+                } else {
+                    song.render_stems(true)
+                }
+            } else {
+                song.render_stems(true)
+            };
             for stem in &stems {
                 if dir.join(&stem.filename).exists() {
                     return Err(format!(
@@ -924,7 +972,10 @@ fn main() -> eframe::Result<()> {
     let mut library = None;
     let mut browser_open = false;
     let mut audio_modal = false;
+    let mut settings_tab = ui::SettingsTab::AudioMidi;
     let mut synth_mode = false;
+    let mut slicer_mode = false;
+    let mut stretch_demo = false;
     let mut pianoroll_lane: Option<ui::NoteLane> = None;
     let mut opened_from_cli = false;
     let mut song = Song::default();
@@ -947,6 +998,15 @@ fn main() -> eframe::Result<()> {
         } else if arg == "--synth" {
             synth_mode = true;
             view = View::Sampler;
+        } else if arg == "--slicer" {
+            slicer_mode = true;
+            view = View::Sampler;
+        } else if arg == "--stretch" {
+            stretch_demo = true;
+            view = View::Arrange;
+        } else if arg == "--plugins" {
+            audio_modal = true;
+            settings_tab = ui::SettingsTab::Plugins;
         } else if arg == "--pianoroll" {
             view = View::Arrange;
             if args.peek().is_some_and(|next| next == "pan") {
@@ -985,6 +1045,7 @@ fn main() -> eframe::Result<()> {
             studio.view = view;
             studio.browser_open = browser_open;
             studio.audio_modal = audio_modal;
+            studio.settings_tab = settings_tab;
             if view == View::Mixer
                 && let Some((ti, si)) =
                     studio
@@ -1036,6 +1097,82 @@ fn main() -> eframe::Result<()> {
                     studio.saved = studio.song.clone();
                     studio.refresh();
                 }
+            }
+            if slicer_mode {
+                let existing = studio.song.channels.iter().position(|c| c.sample.is_some());
+                let idx = existing.unwrap_or_else(|| {
+                    let rate = oxyloops_engine::RATE as u32;
+                    let total = rate as usize * 2;
+                    let mut pcm = vec![0i16; total];
+                    for hit in 0..8 {
+                        let start = hit * (total / 8);
+                        let freq = if hit % 2 == 0 { 160. } else { 320. };
+                        for i in 0..9000 {
+                            let t = i as f32 / rate as f32;
+                            let env = (-t * 22.).exp();
+                            let s = ((t * freq * std::f32::consts::TAU).sin() * 0.72
+                                + (t * freq * 3.1 * std::f32::consts::TAU).sin() * 0.28)
+                                * env;
+                            pcm[start + i] = (s * 29_000.) as i16;
+                        }
+                    }
+                    let sample =
+                        Sample::from_pcm_i16("break-demo.wav".into(), rate, 1, pcm).unwrap();
+                    studio.song.add_sample_channel(sample).unwrap_or(0)
+                });
+                if studio.song.channels[idx].slicer.slices.is_empty() {
+                    studio.song.auto_slice_channel(idx);
+                    studio.song.dump_slicer_to_pattern(idx, 0, 1);
+                }
+                studio.channel = idx;
+                studio.slicer_mode = true;
+                studio.selected_slice = 1.min(
+                    studio.song.channels[idx]
+                        .slicer
+                        .slices
+                        .len()
+                        .saturating_sub(1),
+                );
+                studio.saved = studio.song.clone();
+                studio.refresh();
+            }
+            if stretch_demo {
+                let rate = oxyloops_engine::RATE as u32;
+                let frames = rate as usize * 3;
+                let mut pcm = Vec::with_capacity(frames * 2);
+                for i in 0..frames {
+                    let t = i as f32 / rate as f32;
+                    let env = 0.55 + 0.35 * (t * 2.5 * std::f32::consts::TAU).sin();
+                    let s = ((t * 220. * std::f32::consts::TAU).sin() * 0.5
+                        + (t * 330. * std::f32::consts::TAU).sin() * 0.35)
+                        * env;
+                    pcm.push((s * 28_000.) as i16);
+                    pcm.push((s * 0.85 * 28_000.) as i16);
+                }
+                let asset = AudioAsset::from_pcm_i16(0, "Synth Loop".into(), rate, 2, pcm).unwrap();
+                let trk = studio.song.mixer_tracks[6].id;
+                if let Some(ac_id) = studio.song.add_audio_asset_and_clip(asset, 2, trk, 0) {
+                    studio.song.fit_audio_clip_to_bars(ac_id, 2);
+                    if let Some(ac) = studio.song.audio_clips.iter_mut().find(|c| c.id == ac_id) {
+                        ac.pitch_semitones = 3;
+                    }
+                    studio.selected_audio_clip = Some(ac_id);
+                }
+                studio
+                    .song
+                    .add_plugin_channel(oxyloops_song::PluginSpec::default_fm_synth());
+                studio.song.mixer_tracks[0]
+                    .inserts
+                    .slots
+                    .push(oxyloops_song::effects::Insert {
+                        bypass: false,
+                        effect: oxyloops_song::effects::Effect::Plugin(
+                            oxyloops_song::PluginSpec::default_chorus(),
+                        ),
+                    });
+                studio.song.bars = studio.song.bars.max(4);
+                studio.saved = studio.song.clone();
+                studio.refresh();
             }
             if let Some(folder) = library {
                 studio.library.browse(folder)

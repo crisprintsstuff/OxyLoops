@@ -24,14 +24,14 @@ fn v1_migration_and_v7_round_trip() {
     let legacy =
         serde_json::json!({"version": 1, "bpm": 130, "swing": 25, "tracks": vec![track; 6]});
     let song = Song::load(legacy.to_string().as_bytes()).unwrap();
-    assert_eq!(song.version(), 8);
+    assert_eq!(song.version(), 9);
     assert_eq!(song.mixer_tracks.len(), 8);
     assert_eq!(song.mixer_tracks[0].level, 80);
     assert_eq!(song.channels[0].level, 100);
     assert_eq!(song.patterns[0].notes(ch_id(&song, 0)), [note(0)]);
     assert_eq!(Song::load(&song.save()).unwrap(), song);
     assert!(Song::load(b"{\"version\":3}").is_err());
-    assert!(Song::load(b"{\"version\":8}").is_err());
+    assert!(Song::load(b"{\"version\":9}").is_err());
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn v5_migration_and_v7_round_trip() {
         "next_id": 100
     });
     let migrated = Song::load(v5.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 8);
+    assert_eq!(migrated.version(), 9);
     assert_eq!(migrated.mixer_tracks.len(), 8);
     assert_eq!(migrated.mixer_tracks[0].level, 80);
     assert_eq!(migrated.channels[0].level, 100);
@@ -172,7 +172,7 @@ fn v2_v3_v4_migration_preserves_differing_banks_samples_volume_and_inserts() {
         "lanes": lanes,
     });
     let migrated = Song::load(v4.to_string().as_bytes()).unwrap();
-    assert_eq!(migrated.version(), 8);
+    assert_eq!(migrated.version(), 9);
     assert_eq!(migrated.patterns.len(), 2);
     assert_eq!(migrated.mixer_tracks[0].inserts.slots.len(), 1);
     assert_eq!(migrated.mixer_tracks[1].pan, -50);
@@ -557,8 +557,8 @@ mod inserts {
             bypass: false,
             slots: effects
                 .iter()
-                .map(|&effect| Insert {
-                    effect,
+                .map(|effect| Insert {
+                    effect: effect.clone(),
                     bypass: false,
                 })
                 .collect(),
@@ -584,7 +584,7 @@ mod inserts {
         }])
         .process(&mut treble, 120);
         assert!(treble[1024][0].abs() < 0.25);
-        chain(&[Effect::DEFAULTS[2]]).process(&mut signal, 120);
+        chain(&[Effect::defaults()[2].clone()]).process(&mut signal, 120);
         assert!(signal[1000][0] < 0.3);
         assert_eq!(signal[1000][0], signal[1000][1] * 2.);
     }
@@ -639,7 +639,7 @@ mod inserts {
                 mid: 0,
                 high: 0,
             },
-            Effect::DEFAULTS[2],
+            Effect::defaults()[2].clone(),
         ]);
         let dry = vec![[0.4; 2]; 2048];
         let mut first = dry.clone();
@@ -666,11 +666,8 @@ mod inserts {
             mix: 75,
         };
         assert!(c.validate().is_err());
-        assert!(
-            chain(&[Effect::DEFAULTS[0]; MAX_SLOTS + 1])
-                .validate()
-                .is_err()
-        );
+        let too_many = vec![Effect::defaults()[0].clone(); MAX_SLOTS + 1];
+        assert!(chain(&too_many).validate().is_err());
     }
     #[test]
     fn wet_mix_persists_and_meters_follow_inserts() {
@@ -692,7 +689,7 @@ mod inserts {
         assert!(delayed.samples[..192000].iter().all(|s| *s == 0.));
         assert!(delayed.samples[192000..].iter().any(|s| s.abs() > 0.01));
         assert!(delayed.meters[100][0][0] > 0.);
-        song.master_inserts = chain(&Effect::DEFAULTS);
+        song.master_inserts = chain(&Effect::defaults());
         let wet = song.mix(None);
         let reopened = Song::load(&song.save()).unwrap();
         assert_eq!(reopened, song);
@@ -1431,7 +1428,7 @@ mod live {
         });
 
         let migrated = Song::load(v6.to_string().as_bytes()).unwrap();
-        assert_eq!(migrated.version(), 8);
+        assert_eq!(migrated.version(), 9);
         assert_eq!(migrated.mixer_tracks.len(), 8);
         assert_eq!(migrated.mixer_tracks[0].level, 72);
         assert_eq!(migrated.mixer_tracks[0].inserts, eq_chain);
@@ -1939,7 +1936,7 @@ mod live {
         obj.remove("audio_clips");
         obj.remove("midi_mappings");
         let migrated = Song::load(v7.to_string().as_bytes()).unwrap();
-        assert_eq!(migrated.version(), 8);
+        assert_eq!(migrated.version(), 9);
         assert_eq!(migrated.bpm, 128);
         assert!(migrated.audio_assets.is_empty());
         assert!(migrated.audio_clips.is_empty());
@@ -1947,10 +1944,10 @@ mod live {
         let saved = migrated.save();
         assert_eq!(Song::load(&saved).unwrap(), migrated);
 
-        // Unsupported version 9 must fail.
-        let mut v9 = v7;
-        v9["version"] = 9.into();
-        assert!(Song::load(v9.to_string().as_bytes()).is_err());
+        // Unsupported version 10 must fail.
+        let mut v10 = v7;
+        v10["version"] = 10.into();
+        assert!(Song::load(v10.to_string().as_bytes()).is_err());
     }
 
     #[test]
@@ -2396,4 +2393,250 @@ fn piano_roll_note_ops_preserve_validation_and_prevent_overlaps() {
     song.delete_notes(0, ch, &all_keys);
     assert!(!song.patterns[0].tracks.contains_key(&ch));
     song.validate().unwrap();
+}
+
+#[test]
+fn v8_migration_and_v9_round_trip() {
+    let mut song = Song {
+        bpm: 132,
+        ..Default::default()
+    };
+    let mut v8: serde_json::Value = serde_json::to_value(&song).unwrap();
+    v8["version"] = 8.into();
+    for ch in v8["channels"].as_array_mut().unwrap() {
+        let obj = ch.as_object_mut().unwrap();
+        obj.remove("slicer");
+        obj.remove("plugin");
+    }
+    let migrated = Song::load(v8.to_string().as_bytes()).unwrap();
+    assert_eq!(migrated.version(), 9);
+    assert_eq!(migrated.bpm, 132);
+    assert!(!migrated.channels[0].slicer.enabled);
+    assert!(migrated.channels[0].plugin.is_none());
+    assert_eq!(Song::load(&migrated.save()).unwrap(), migrated);
+
+    let plg_idx = song
+        .add_plugin_channel(crate::PluginSpec::default_fm_synth())
+        .unwrap();
+    assert_eq!(song.channels[plg_idx].generator, Generator::Plugin);
+    let saved = song.save();
+    assert_eq!(Song::load(&saved).unwrap(), song);
+}
+
+#[test]
+fn beat_slicer_detects_transients_snaps_dumps_and_matches_live() {
+    // Synthesize 4 sharp drum hits spaced evenly across 1 second at 48 kHz.
+    let rate = 48_000u32;
+    let total = 48_000usize;
+    let mut pcm = vec![0i16; total];
+    for hit in 0..4 {
+        let start = hit * 12_000;
+        for i in 0..6000 {
+            let t = i as f32 / rate as f32;
+            let env = (-t * 28.).exp();
+            let s = ((t * 180. * std::f32::consts::TAU).sin() * 0.7
+                + (t * 920. * std::f32::consts::TAU).sin() * 0.3)
+                * env;
+            pcm[start + i] = (s * 30_000.) as i16;
+        }
+    }
+    let sample = crate::Sample::from_pcm_i16("break.wav".into(), rate, 1, pcm).unwrap();
+    let mut song = Song {
+        bars: 1,
+        bpm: 120,
+        ..Default::default()
+    };
+    song.patterns[0].tracks.clear();
+    let idx = song.add_sample_channel(sample).unwrap();
+    let count = song.auto_slice_channel(idx);
+    assert!(
+        (4..=6).contains(&count),
+        "expected ~4 detected hits, got {count}"
+    );
+    song.snap_slices_zero_crossing(idx);
+    let added = song.add_slice_marker(idx, 18_000).unwrap();
+    song.move_slice_marker(idx, added, 19_000);
+    song.delete_slice_marker(idx, added);
+    let placed = song.dump_slicer_to_pattern(idx, 0, 1);
+    assert_eq!(placed, count);
+    song.channels[idx].slicer.slices[0].gain = 90;
+    song.channels[idx].slicer.slices[0].pitch = 2;
+    song.validate().unwrap();
+
+    let preview = song.preview(idx, song.channels[idx].slicer.root_note);
+    assert!(preview.iter().any(|f| f[0].abs() > 0.05));
+
+    // Verify live block output matches offline render closely.
+    let offline = song.render(None);
+    let mut engine = crate::realtime::LiveEngine::new(song.clone());
+    engine.apply_command(crate::realtime::Command::SetPlaying(true));
+    let mut live = Vec::with_capacity(offline.len());
+    let mut blk = [[0f32; 2]; crate::realtime::BLOCK];
+    while live.len() / 2 < offline.len() / 2 {
+        let take = (offline.len() / 2 - live.len() / 2).min(crate::realtime::BLOCK);
+        engine.render_block(&mut blk[..take]);
+        for f in &blk[..take] {
+            live.push(f[0]);
+            live.push(f[1]);
+        }
+    }
+    let max_diff = offline
+        .iter()
+        .zip(&live)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_diff < 1e-3,
+        "slicer live-to-offline diff too high: {max_diff}"
+    );
+}
+
+#[test]
+fn wsola_stretch_preserves_pitch_shifts_independently_and_matches_live() {
+    let rate = 48_000u32;
+    let frames = 48_000usize;
+    let freq = 440.0f64;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(rate);
+        let s = (t * freq * std::f64::consts::TAU).sin() * 0.5;
+        let q = (s * 32_000.) as i16;
+        pcm.push(q);
+        pcm.push(q);
+    }
+    let asset = crate::AudioAsset::from_pcm_i16(1, "tone".into(), rate, 2, pcm).unwrap();
+
+    // Measure frequency via positive zero-crossings over the middle 50%.
+    let est_hz = |buf: &[[f32; 2]]| -> f64 {
+        let lo = buf.len() / 4;
+        let hi = buf.len() * 3 / 4;
+        let mut crossings = 0usize;
+        for w in buf[lo..hi].windows(2) {
+            if w[0][0] <= 0. && w[1][0] > 0. {
+                crossings += 1;
+            }
+        }
+        crossings as f64 * f64::from(rate) / (hi - lo) as f64
+    };
+
+    let t0 = std::time::Instant::now();
+    let stretched = crate::stretch::stretch_asset(&asset, 1.5, 0);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        (stretched.frames.len() as isize - 72_000).abs() <= 4,
+        "unexpected stretched len: {}",
+        stretched.frames.len()
+    );
+    let hz_same = est_hz(&stretched.frames);
+    assert!(
+        (hz_same - 440.0).abs() < 15.0,
+        "expected ~440 Hz after 1.5x WSOLA, got {hz_same:.1} Hz"
+    );
+    let shifted = crate::stretch::stretch_asset(&asset, 1.0, 5);
+    let expected_hz = 440.0 * 2f64.powf(5.0 / 12.0);
+    let hz_shifted = est_hz(&shifted.frames);
+    assert!(
+        (hz_shifted - expected_hz).abs() < 25.0,
+        "expected ~{expected_hz:.1} Hz after +5 st, got {hz_shifted:.1} Hz"
+    );
+    assert!(elapsed_ms < 2000, "WSOLA took too long: {elapsed_ms} ms");
+
+    let mut song = Song {
+        bars: 1,
+        bpm: 120,
+        ..Default::default()
+    };
+    song.clips.clear();
+    let trk_id = song.mixer_tracks[0].id;
+    let ac_id = song.add_audio_asset_and_clip(asset, 0, trk_id, 0).unwrap();
+    assert!(song.fit_audio_clip_to_bars(ac_id, 1));
+    song.audio_clips[0].pitch_semitones = 3;
+    song.validate().unwrap();
+    assert!(song.audio_clips[0].stretch_mode == crate::StretchMode::Stretch);
+
+    let offline = song.render(None);
+    let mut engine = crate::realtime::LiveEngine::new(song.clone());
+    engine.apply_command(crate::realtime::Command::SetPlaying(true));
+    let mut live = Vec::with_capacity(offline.len());
+    let mut blk = [[0f32; 2]; crate::realtime::BLOCK];
+    while live.len() / 2 < offline.len() / 2 {
+        let take = (offline.len() / 2 - live.len() / 2).min(crate::realtime::BLOCK);
+        engine.render_block(&mut blk[..take]);
+        for f in &blk[..take] {
+            live.push(f[0]);
+            live.push(f[1]);
+        }
+    }
+    let max_diff = offline
+        .iter()
+        .zip(&live)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_diff < 1e-3,
+        "stretched audio clip live-to-offline diff too high: {max_diff}"
+    );
+}
+
+#[test]
+fn plugin_ipc_framing_validation_and_rt_bridge_preserves_dry_input() {
+    use crate::plugin::{
+        IpcMessage, PluginRtBridge, read_frame, track_insert_binding_id, write_frame,
+    };
+
+    let mut spec = crate::PluginSpec::default_fm_synth();
+    spec.validate().unwrap();
+    spec.plugin_id = "../evil".into();
+    assert!(spec.validate().is_err());
+
+    let msg = IpcMessage::HelloAck {
+        worker: "test".into(),
+        protocol_version: 1,
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &msg).unwrap();
+    let decoded = read_frame(&mut std::io::Cursor::new(&wire)).unwrap();
+    assert_eq!(decoded, msg);
+
+    let mut bad = wire.clone();
+    bad[0] = b'X';
+    assert!(read_frame(&mut std::io::Cursor::new(&bad)).is_err());
+    let mut bad_ver = wire.clone();
+    bad_ver[4] = 99;
+    assert!(read_frame(&mut std::io::Cursor::new(&bad_ver)).is_err());
+
+    // Critical regression check: wet response from block 0 must NOT overwrite dry input for block 1!
+    let bridge = PluginRtBridge::new();
+    let binding = track_insert_binding_id(1, 0);
+    bridge.bind_slot(0, binding);
+
+    let mut blk0 = [[0.25f32, -0.25]; crate::realtime::BLOCK];
+    assert!(!bridge.exchange_block(binding, blk0.len(), 120, true, &[], &mut blk0, false));
+    assert_eq!(blk0[0], [0.25, -0.25]); // dry preserved on first block
+
+    let req0 = bridge.poll_slot_request(0).unwrap();
+    assert_eq!(req0.in_l[0], 0.25);
+    assert_eq!(req0.in_r[0], -0.25);
+    let wet_l = vec![0.9f32; req0.frames];
+    let wet_r = vec![-0.9f32; req0.frames];
+    bridge.complete_slot_response(0, binding, &wet_l, &wet_r);
+
+    let mut blk1 = [[0.4f32, -0.4]; crate::realtime::BLOCK];
+    assert!(bridge.exchange_block(binding, blk1.len(), 120, true, &[], &mut blk1, false));
+    assert_eq!(blk1[0], [0.9, -0.9]); // wet output returned for block 1
+
+    let req1 = bridge.poll_slot_request(0).unwrap();
+    assert_eq!(req1.in_l[0], 0.4); // dry blk1 sent to worker, NOT wet 0.9!
+    assert_eq!(req1.in_r[0], -0.4);
+
+    // Underrun when worker has not completed request yet.
+    let mut blk2 = [[0.1f32, -0.1]; crate::realtime::BLOCK];
+    assert!(!bridge.exchange_block(binding, blk2.len(), 120, true, &[], &mut blk2, false));
+    assert_eq!(bridge.slot_underruns(binding), 1);
+
+    // Crash fallback preserves dry audio.
+    bridge.mark_crashed(binding);
+    assert!(bridge.is_crashed(binding));
+    assert!(!bridge.exchange_block(binding, blk2.len(), 120, true, &[], &mut blk2, false));
+    assert_eq!(blk2[0], [0.1, -0.1]);
 }

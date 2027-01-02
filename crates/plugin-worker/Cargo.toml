@@ -1,0 +1,10 @@
+[package]
+name = "oxyloops-plugin-worker"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxyloops-song = { path = "../song" }

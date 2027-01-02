@@ -190,3 +190,35 @@ shared `Arc` PCM), straight-grid Playlist `audio_clips`, and `midi_mappings`.
   rejection, stem rendering/ZIP export, live-only metronome click, `InputRing`
   wrap/overflow/finalization, `RecoveryStore`, and desktop UI workflows.
 
+## Out-of-process plugin bridge, beat slicer and WSOLA stretching
+
+RFC 0010 upgrades projects to version 9 JSON with lossless v1–v8 migration,
+adding zero new external Rust crate dependencies and preserving
+`unsafe_code = "forbid"` across the entire workspace (including
+`crates/plugin-worker`).
+
+- Transient beat slicing (`crates/song/src/slicer.rs`) uses RMS energy and
+  High-Frequency Content (HFC) onset detection informed by Bello, Daudet,
+  Abdallah, Duxbury, Davies & Sandler (2005), *A Tutorial on Onset Detection in
+  Music Signals*, IEEE Transactions on Speech and Audio Processing 13(5),
+  1035–1047. Zero-crossing snapping, de-click fades, and `VoiceKind::Slice`
+  were written independently in safe Rust.
+- Pitch-independent time-stretching (`crates/song/src/stretch.rs`) implements
+  stereo-linked Waveform Similarity Overlap-Add (WSOLA) informed by Verhelst &
+  Roelands (1993), *An Overlap-Add Technique Based on Waveform Similarity
+  (WSOLA) for High Quality Time-Scale Modification of Speech*, IEEE ICASSP 1993,
+  paired with 4-point Catmull-Rom pitch resampling.
+- The `OXYP v1` length-prefixed JSON IPC protocol (`crates/song/src/plugin.rs`)
+  and standalone stdio worker (`crates/plugin-worker`) were written
+  independently with clean-room built-in FM synth, chorus, bitcrusher, and
+  crash-test processors using only Rust `std` and `oxyloops-song`.
+- The optional standalone C99 CLAP adapter template
+  (`extras/clap-bridge/oxyloops_clap_bridge.c`) targets the public
+  MIT-licensed *CLAP 1.2* specification and lives outside the Cargo workspace
+  so native C FFI never enters any Rust crate.
+- Tests use exclusively synthetic generated audio buffers and cover v8→v9
+  migration, transient detection/zero-crossing/dump/live parity, WSOLA
+  duration/pitch/live parity, `OXYP v1` framing/dry-input preservation, real
+  subprocess crash isolation (exit code `42`), and desktop UI workflows.
+
+

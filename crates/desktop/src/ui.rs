@@ -3,9 +3,11 @@ mod browser;
 mod mixer;
 mod pianoroll;
 mod playlist;
+mod plugin;
 mod rack;
 mod sampler;
 mod settings;
+mod slicer;
 mod synth;
 use crate::audio::Audio;
 use eframe::egui::{Color32 as C, *};
@@ -16,6 +18,7 @@ use oxyloops_song::{
 };
 pub(crate) use pianoroll::{NoteLane, PrDrag};
 pub(crate) use playlist::{AudioDrag, AutoDrag, ClipDrag};
+pub(crate) use settings::SettingsTab;
 use std::time::{Duration, Instant};
 
 const BG: C = C::from_rgb(16, 17, 22);
@@ -914,11 +917,20 @@ impl Studio {
             ui.label("Tune");
             number(ui, &mut ch.tune, -12..=12);
             if ch.sample.is_some() {
-                if ui.button("Edit WAV").clicked() {
+                let open_slicer = ch.slicer.enabled;
+                if ui
+                    .button(if open_slicer { "Slicer" } else { "Edit WAV" })
+                    .clicked()
+                {
                     self.view = View::Sampler;
+                    self.slicer_mode = open_slicer;
                 }
             } else if ch.generator == Generator::Synth {
                 if ui.button("Edit synth").clicked() {
+                    self.view = View::Sampler;
+                }
+            } else if ch.generator == Generator::Plugin {
+                if ui.button("Edit plugin").clicked() {
                     self.view = View::Sampler;
                 }
             } else {
@@ -1109,11 +1121,27 @@ impl Studio {
                 }
                 ui.painter()
                     .rect_filled(harea(0., y + 3., 4., row_h - 9.), 2., color);
-                let short: String = name.chars().take(12).collect();
+                let badge =
+                    if ch.sample.is_some() && ch.slicer.enabled && !ch.slicer.slices.is_empty() {
+                        Some(("SL", COLORS[4]))
+                    } else if ch.generator == Generator::Plugin && ch.sample.is_none() {
+                        Some(("PLG", COLORS[2]))
+                    } else {
+                        None
+                    };
+                let short: String = name
+                    .chars()
+                    .take(if badge.is_some() { 9 } else { 12 })
+                    .collect();
                 let display = if has_pr { format!("{short}*") } else { short };
+                let text_rect = if badge.is_some() {
+                    Rect::from_min_max(head.min + vec2(5., 0.), head.max - vec2(28., 0.))
+                } else {
+                    head.shrink2(vec2(5., 0.))
+                };
                 label(
                     ui,
-                    head.shrink2(vec2(5., 0.)),
+                    text_rect,
                     display,
                     if self.channel == i || held {
                         color
@@ -1122,6 +1150,20 @@ impl Studio {
                     },
                     12.,
                 );
+                if let Some((tag, bcol)) = badge {
+                    let br = Rect::from_min_max(
+                        pos2(head.right() - 27., head.top() + 5.),
+                        pos2(head.right() - 3., head.bottom() - 5.),
+                    );
+                    ui.painter().rect_filled(br, 2., bcol.gamma_multiply(0.22));
+                    ui.painter().text(
+                        br.center(),
+                        Align2::CENTER_CENTER,
+                        tag,
+                        FontId::monospace(8.5),
+                        bcol,
+                    );
+                }
                 let ch = &mut self.song.channels[i];
                 for (j, (text, flag)) in [("M", &mut ch.mute), ("S", &mut ch.solo)]
                     .into_iter()
@@ -1343,7 +1385,7 @@ mod tests {
             .slots
             .push(oxyloops_song::effects::Insert {
                 bypass: false,
-                effect: oxyloops_song::effects::Effect::DEFAULTS[0],
+                effect: oxyloops_song::effects::Effect::defaults()[0].clone(),
             });
         run_ui(&ctx, &mut app, vec![]);
         app.bus = None;
@@ -1604,7 +1646,7 @@ mod tests {
         let bytes = app.song.save();
         let loaded = oxyloops_song::Song::load(&bytes).unwrap();
         assert_eq!(loaded, app.song);
-        assert_eq!(loaded.version(), 8);
+        assert_eq!(loaded.version(), 9);
     }
 
     #[test]
@@ -1845,7 +1887,7 @@ mod tests {
         let bytes = app.song.save();
         let loaded = oxyloops_song::Song::load(&bytes).unwrap();
         assert_eq!(loaded, app.song);
-        assert_eq!(loaded.version(), 8);
+        assert_eq!(loaded.version(), 9);
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("selected_auto_clip"));
         assert!(!text.contains("auto_drag"));
@@ -1926,5 +1968,118 @@ mod tests {
         assert!(!json.contains("audio_drag"));
         assert!(!json.contains("rec_armed"));
         assert!(!json.contains("metronome"));
+    }
+
+    #[test]
+    fn rfc0010_slicer_stretch_plugins_and_settings_ui_workflow() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = Studio::new(oxyloops_song::Song::default(), None);
+        app.browser_open = false;
+
+        // 1. Beat slicer: synthetic 4-hit percussive break, auto-slice, dump to pattern, render Slicer & Arrange.
+        let rate = oxyloops_engine::RATE;
+        let len = rate;
+        let mut mono = vec![0f32; len];
+        for hit in 0..4 {
+            let start = hit * (len / 4);
+            for i in 0..(rate / 8).min(len - start) {
+                let env = (-18.0 * i as f32 / rate as f32).exp();
+                mono[start + i] =
+                    ((i as f32 * 0.08).sin() + (i as f32 * 0.37).sin() * 0.5) * env * 0.8;
+            }
+        }
+        let wav = oxyloops_engine::wav(&mono);
+        let sample = oxyloops_song::Sample::from_wav("break.wav".into(), &wav).unwrap();
+        let ch_idx = app.song.add_sample_channel(sample).unwrap();
+        app.channel = ch_idx;
+        let detected = app.song.auto_slice_channel(ch_idx);
+        assert!(detected >= 2);
+        let placed = app.song.dump_slicer_to_pattern(ch_idx, 0, 1);
+        assert!(placed >= 2);
+        app.slicer_mode = true;
+        app.view = View::Sampler;
+        run_ui(&ctx, &mut app, vec![]);
+        app.view = View::Arrange;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // 2. Out-of-process plugin instrument & FX insert rendering.
+        let plg_idx = app
+            .song
+            .add_plugin_channel(oxyloops_song::PluginSpec::default_fm_synth())
+            .unwrap();
+        app.channel = plg_idx;
+        app.view = View::Sampler;
+        run_ui(&ctx, &mut app, vec![]);
+        app.song.mixer_tracks[0]
+            .inserts
+            .slots
+            .push(oxyloops_song::effects::Insert {
+                bypass: false,
+                effect: oxyloops_song::effects::Effect::Plugin(
+                    oxyloops_song::PluginSpec::default_chorus(),
+                ),
+            });
+        app.song
+            .master_inserts
+            .slots
+            .push(oxyloops_song::effects::Insert {
+                bypass: false,
+                effect: oxyloops_song::effects::Effect::Plugin(
+                    oxyloops_song::PluginSpec::default_bitcrusher(),
+                ),
+            });
+        app.view = View::Mixer;
+        app.bus = Some(0);
+        app.slot = 0;
+        run_ui(&ctx, &mut app, vec![]);
+        app.bus = None;
+        app.slot = 0;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // 3. WSOLA time-stretched & pitch-shifted AudioClip rendering.
+        let pcm: Vec<i16> = mono
+            .iter()
+            .map(|&s| (s.clamp(-1., 1.) * 28000.) as i16)
+            .collect();
+        let asset =
+            oxyloops_song::AudioAsset::from_pcm_i16(0, "Loop".into(), rate as u32, 1, pcm).unwrap();
+        let trk_id = app.song.mixer_tracks[0].id;
+        let ac_id = app
+            .song
+            .add_audio_asset_and_clip(asset, 2, trk_id, 0)
+            .unwrap();
+        assert!(app.song.fit_audio_clip_to_bars(ac_id, 2));
+        if let Some(ac) = app.song.audio_clips.iter_mut().find(|c| c.id == ac_id) {
+            ac.pitch_semitones = 3;
+        }
+        app.selected_audio_clip = Some(ac_id);
+        app.view = View::Arrange;
+        run_ui(&ctx, &mut app, vec![]);
+
+        // 4. Settings modal Audio & MIDI + Plugins tabs render cleanly and keep host paths session-only.
+        let custom_dir = std::path::PathBuf::from("/tmp/oxyloops-session-only-plugins");
+        app.plugin_host.config.custom_dirs.push(custom_dir.clone());
+        app.plugin_host.config.external_bridge =
+            Some(std::path::PathBuf::from("/tmp/fake-clap-bridge"));
+        app.audio_modal = true;
+        app.settings_tab = SettingsTab::Plugins;
+        run_ui(&ctx, &mut app, vec![]);
+        app.settings_tab = SettingsTab::AudioMidi;
+        run_ui(&ctx, &mut app, vec![]);
+        app.audio_modal = false;
+
+        app.song.validate().unwrap();
+        let saved = app.song.save();
+        let loaded = oxyloops_song::Song::load(&saved).unwrap();
+        assert_eq!(loaded.version(), 9);
+        assert_eq!(loaded, app.song);
+        let text = String::from_utf8(saved).unwrap();
+        assert!(!text.contains("oxyloops-session-only-plugins"));
+        assert!(!text.contains("fake-clap-bridge"));
+        assert!(!text.contains("settings_tab"));
+        assert!(!text.contains("slicer_mode"));
+        assert!(!text.contains("selected_slice"));
+        assert!(!text.contains("slice_drag"));
     }
 }

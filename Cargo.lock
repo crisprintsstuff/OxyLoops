@@ -2390,6 +2390,13 @@ name = "oxyloops-engine"
 version = "0.1.0"
 
 [[package]]
+name = "oxyloops-plugin-worker"
+version = "0.1.0"
+dependencies = [
+ "oxyloops-song",
+]
+
+[[package]]
 name = "oxyloops-song"
 version = "0.1.0"
 dependencies = [

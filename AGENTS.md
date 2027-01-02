@@ -108,3 +108,21 @@ and audio-clip UI selection strictly session-only (outside project JSON).
 Benchmark `render_timing` dry, `--effects`, `--synth`, `--mixer` and
 `--audio-clips`.
 
+## Out-of-process plugins, beat slicer and WSOLA stretch (v9)
+
+Read RFC 0010 before changing `crates/song/src/{plugin,slicer,stretch}.rs`,
+`crates/plugin-worker/`, `extras/clap-bridge/`, `crates/desktop/src/plugin_host.rs`,
+or `crates/desktop/src/ui/{slicer,plugin,settings}.rs`. Preserve lossless v1–v8
+migration into version 9 JSON (`Generator::Plugin`, `Effect::Plugin`,
+`Channel::slicer`, `AudioClip::stretch_mode`/`stretch_ratio`/`pitch_semitones`,
+`ChannelPluginParam`, `InsertPluginParam`). Keep `unsafe_code = "forbid"` in
+every workspace crate including `crates/plugin-worker` (keep C FFI strictly in
+`extras/clap-bridge/` outside Cargo). Keep `PluginRtBridge::exchange_block`
+lock-free/zero-allocation and capture dry input before writing wet output. Keep
+WSOLA pre-stretching off the audio thread via `UpdatePreparer`'s bounded
+32-entry cache, and keep `slicer_mode`, `selected_slice`, `slice_drag`,
+`settings_tab`, plugin scan directories, and external bridge helper paths
+strictly session-only (outside project JSON). Benchmark `render_timing` dry,
+`--effects`, `--synth`, `--mixer`, `--audio-clips`, `--slicer` and `--stretch`.
+
+

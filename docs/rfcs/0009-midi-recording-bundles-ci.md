@@ -1,5 +1,5 @@
 # RFC 0009 — MIDI, audio recording, project bundles and cross-platform CI
-Draft for review
+Implemented (PR #11)
 
 ## Motivation
 Through version 7, OxyLoops supports live keyboard playing, short embedded WAV

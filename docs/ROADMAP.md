@@ -1,6 +1,6 @@
 # OxyLoops roadmap
 
-Last updated 2027-01-01. Routable mixer, 7-band parametric EQ, sidechain compression and universal automation clips merged (PR #10). MIDI I/O, audio recording, long audio clips, ZIP project bundles, stem export, autosave/recovery and cross-platform CI (RFC 0009) under review.
+Last updated 2027-01-01. MIDI I/O, audio recording, long audio clips, ZIP project bundles, stem export, autosave/recovery and cross-platform CI merged (PR #11). Out-of-process plugin bridge, beat slicer and WSOLA time-stretching (RFC 0010) under review.
 
 ## Usable today
 
@@ -21,11 +21,13 @@ Last updated 2027-01-01. Routable mixer, 7-band parametric EQ, sidechain compres
 - [x] Deep 128-note zoomable Piano Roll UI (triplet/sub-step snap, drag-resize, marquee multi-select, move/copy-drag, ghost notes, slide-note drawing/toggle, per-note Velocity and Pan lanes)
 - [x] Version 7 projects with decoupled routable mixer tracks (`1..=32`, DAG buses, sends, solo-independent sidechain triggers, piecewise dB faders `0..=125`), 7-band RBJ parametric EQ, Saturator, SVF Filter, sidechain Compressor, and universal tension-curved automation clips
 - [x] Version 8 projects with long waveform audio clips (up to 180 s), MIDI 1.0 device I/O & CC learn, Format 0/1 `.mid` import/export, wait-free audio input recording, live-only metronome click, `.oxyloops.zip` project bundles, mixer stem export, crash-recovery autosave, and cross-platform CI
+- [x] Version 9 projects with `OXYP v1` out-of-process plugin bridge (`oxyloops-plugin-worker`, built-in FM synth/chorus/bitcrusher, optional external C99 CLAP 1.2 adapter template), transient beat slicer, and pitch-independent WSOLA time-stretching / pitch shifting
 - [x] Engine, document, interaction, screenshot and virtual output checks
 
 ## Remaining work
 
 - [ ] **RFC 0009 physical QA**: Maintainer hardware listening, microphone recording, physical USB MIDI controller, and Windows/macOS interactive dialog verification (checklist in `docs/rfcs/0009-midi-recording-bundles-ci.md`)
-- [ ] **RFC 0010 — Out-of-process plugin hosting & beat slicing**: CLAP/VST3 plugin bridge keeping `unsafe_code = "forbid"` in the workspace, transient beat slicing, and pitch-independent time-stretching
+- [ ] **RFC 0010 physical / external-plugin QA**: WSOLA & beat-slicer listening tests, compiling/testing `extras/clap-bridge/` against real third-party CLAP 1.2 plugins, and interactive OS plugin folder/helper dialogs (checklist in `docs/rfcs/0010-plugin-bridge-slicer-stretch.md`)
+- [ ] **`v0.0.1` release PR**: Add suite-matching Apache-2.0 license, set workspace version `0.0.1`, add release notes/workflow matching `OxyBrush`/`OxyBrush-Beta`/`OxyStudio`
 
 Third-party project compatibility would need a separate clean-room proposal.

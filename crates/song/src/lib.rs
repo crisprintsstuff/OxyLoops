@@ -1,4 +1,4 @@
-//! Device-independent version 8 song document and stereo renderer.
+//! Device-independent version 9 song document and stereo renderer.
 use oxyloops_engine::{RATE, STEPS, VOICES, frames, hit, onset};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,9 +10,15 @@ pub mod bundle;
 pub mod effects;
 use effects::Chain;
 pub mod midi;
+pub mod plugin;
+pub use plugin::{PluginFormat, PluginKind, PluginParam, PluginSpec};
 pub mod realtime;
 mod sample;
 pub use sample::{AudioAsset, MAX_AUDIO_SECS, Sample};
+pub mod slicer;
+pub use slicer::{SliceMarker, SlicerConfig};
+pub mod stretch;
+pub use stretch::{StretchMode, StretchedAudio};
 pub mod synth;
 use synth::{Envelope, SynthPatch, SynthVoice, pan_gains};
 
@@ -109,6 +115,7 @@ pub enum Generator {
     Bass,
     Keys,
     Synth,
+    Plugin,
 }
 
 impl Generator {
@@ -123,7 +130,7 @@ impl Generator {
         Self::Keys,
     ];
 
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Kick,
         Self::Snare,
         Self::ClosedHat,
@@ -133,6 +140,7 @@ impl Generator {
         Self::Bass,
         Self::Keys,
         Self::Synth,
+        Self::Plugin,
     ];
 
     pub fn drum_voice(self) -> Option<usize> {
@@ -143,12 +151,12 @@ impl Generator {
             Self::OpenHat => Some(3),
             Self::Clap => Some(4),
             Self::LowTom => Some(5),
-            Self::Bass | Self::Keys | Self::Synth => None,
+            Self::Bass | Self::Keys | Self::Synth | Self::Plugin => None,
         }
     }
 
     pub fn is_pitched_default(self) -> bool {
-        matches!(self, Self::Bass | Self::Keys | Self::Synth)
+        matches!(self, Self::Bass | Self::Keys | Self::Synth | Self::Plugin)
     }
 
     pub fn default_pitch(self, has_sample: bool) -> u8 {
@@ -170,6 +178,7 @@ impl Generator {
             Self::Bass => "Bass",
             Self::Keys => "Keys",
             Self::Synth => "3-Osc Synth",
+            Self::Plugin => "Plugin",
         }
     }
 
@@ -184,6 +193,7 @@ impl Generator {
             Self::Bass => 6,
             Self::Keys => 7,
             Self::Synth => 3,
+            Self::Plugin => 6,
         }
     }
 }
@@ -295,14 +305,42 @@ impl MixerTrack {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomationTarget {
-    ChannelLevel { channel_id: u32 },
-    ChannelPan { channel_id: u32 },
-    SynthCutoff { channel_id: u32 },
-    SynthResonance { channel_id: u32 },
-    TrackLevel { track_id: u32 },
-    TrackPan { track_id: u32 },
-    TrackSend { track_id: u32, to_track: u32 },
-    InsertParam { track_id: u32, slot: u8, param: u8 },
+    ChannelLevel {
+        channel_id: u32,
+    },
+    ChannelPan {
+        channel_id: u32,
+    },
+    SynthCutoff {
+        channel_id: u32,
+    },
+    SynthResonance {
+        channel_id: u32,
+    },
+    ChannelPluginParam {
+        channel_id: u32,
+        param_id: u32,
+    },
+    TrackLevel {
+        track_id: u32,
+    },
+    TrackPan {
+        track_id: u32,
+    },
+    TrackSend {
+        track_id: u32,
+        to_track: u32,
+    },
+    InsertParam {
+        track_id: u32,
+        slot: u8,
+        param: u8,
+    },
+    InsertPluginParam {
+        track_id: u32,
+        slot: u8,
+        param_id: u32,
+    },
     MasterLevel,
 }
 
@@ -325,6 +363,19 @@ impl AutomationTarget {
             Self::ChannelPan { channel_id } => format!("{} Pan", ch_name(channel_id)),
             Self::SynthCutoff { channel_id } => format!("{} Cutoff", ch_name(channel_id)),
             Self::SynthResonance { channel_id } => format!("{} Res", ch_name(channel_id)),
+            Self::ChannelPluginParam {
+                channel_id,
+                param_id,
+            } => {
+                let p_name = song
+                    .channels
+                    .iter()
+                    .find(|c| c.id == channel_id)
+                    .and_then(|c| c.plugin.as_ref())
+                    .and_then(|p| p.params.iter().find(|x| x.id == param_id))
+                    .map_or("Param", |p| p.name.as_str());
+                format!("{} {p_name}", ch_name(channel_id))
+            }
             Self::TrackLevel { track_id } => format!("{} Vol", trk_name(track_id)),
             Self::TrackPan { track_id } => format!("{} Pan", trk_name(track_id)),
             Self::TrackSend { track_id, to_track } => {
@@ -341,12 +392,31 @@ impl AutomationTarget {
                     .find(|t| t.id == track_id)
                     .and_then(|t| t.inserts.slots.get(usize::from(slot)))
                     .and_then(|s| {
-                        effects::automatable_params(s.effect)
+                        effects::automatable_params(&s.effect)
                             .iter()
                             .find(|&&(p, _)| p == param)
                             .map(|&(_, label)| label)
                     })
                     .unwrap_or("Param");
+                format!("{} S{} {p_name}", trk_name(track_id), slot + 1)
+            }
+            Self::InsertPluginParam {
+                track_id,
+                slot,
+                param_id,
+            } => {
+                let p_name = song
+                    .mixer_tracks
+                    .iter()
+                    .find(|t| t.id == track_id)
+                    .and_then(|t| t.inserts.slots.get(usize::from(slot)))
+                    .and_then(|s| match &s.effect {
+                        effects::Effect::Plugin(spec) => {
+                            spec.params.iter().find(|p| p.id == param_id)
+                        }
+                        _ => None,
+                    })
+                    .map_or("Param", |p| p.name.as_str());
                 format!("{} S{} {p_name}", trk_name(track_id), slot + 1)
             }
             Self::MasterLevel => "Master Vol".into(),
@@ -360,6 +430,7 @@ impl AutomationTarget {
                 | Self::ChannelPan { channel_id }
                 | Self::SynthCutoff { channel_id }
                 | Self::SynthResonance { channel_id }
+                | Self::ChannelPluginParam { channel_id, .. }
                 if channel_id == id
         )
     }
@@ -370,6 +441,7 @@ impl AutomationTarget {
             Self::TrackLevel { track_id }
                 | Self::TrackPan { track_id }
                 | Self::InsertParam { track_id, .. }
+                | Self::InsertPluginParam { track_id, .. }
                 if track_id == id
         ) || matches!(
             *self,
@@ -471,6 +543,10 @@ pub struct Channel {
     pub envelope: Envelope,
     #[serde(default)]
     pub synth: SynthPatch,
+    #[serde(default)]
+    pub slicer: SlicerConfig,
+    #[serde(default)]
+    pub plugin: Option<PluginSpec>,
 }
 
 impl Channel {
@@ -497,6 +573,8 @@ impl Channel {
                 Envelope::default()
             },
             synth: SynthPatch::default(),
+            slicer: SlicerConfig::default(),
+            plugin: (generator == Generator::Plugin).then(PluginSpec::default_fm_synth),
         }
     }
 
@@ -567,6 +645,10 @@ pub struct Clip {
     pub muted: bool,
 }
 
+fn default_stretch_ratio() -> f32 {
+    1.0
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct AudioClip {
     pub id: u32,
@@ -585,6 +667,12 @@ pub struct AudioClip {
     pub fade_out_ms: u16,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub stretch_mode: StretchMode,
+    #[serde(default = "default_stretch_ratio")]
+    pub stretch_ratio: f32,
+    #[serde(default)]
+    pub pitch_semitones: i8,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -706,7 +794,7 @@ impl Default for Song {
             muted: false,
         }];
         Self {
-            version: 8,
+            version: 9,
             master_inserts: Chain::default(),
             master: 100,
             bpm: 120,
@@ -933,11 +1021,13 @@ fn migrate_v6(old: LegacySongV6) -> Song {
             cut_by: c.cut_by,
             envelope: c.envelope,
             synth: c.synth,
+            slicer: SlicerConfig::default(),
+            plugin: None,
         });
     }
 
     Song {
-        version: 8,
+        version: 9,
         master_inserts: old.master_inserts,
         master: old.master,
         bpm: old.bpm,
@@ -1104,12 +1194,12 @@ impl Song {
                 let old: LegacySongV6 = serde_json::from_value(value).map_err(|e| e.to_string())?;
                 migrate_v6(old)
             }
-            Some(7) => {
+            Some(7..=8) => {
                 let mut song: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                song.version = 8;
+                song.version = 9;
                 song
             }
-            Some(8) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+            Some(9) => serde_json::from_value(value).map_err(|e| e.to_string())?,
             _ => return Err("Unsupported OxyLoops project version".into()),
         };
         song.validate()?;
@@ -1177,7 +1267,7 @@ impl Song {
 
     pub fn validate(&self) -> Result<(), String> {
         self.master_inserts.validate()?;
-        if self.version != 8
+        if self.version != 9
             || self.master > MAX_FADER
             || !(40..=240).contains(&self.bpm)
             || self.swing > 75
@@ -1236,6 +1326,10 @@ impl Song {
             }
             if let Some(sample) = &ch.sample {
                 sample.validate()?;
+            }
+            ch.slicer.validate(ch.sample.as_ref())?;
+            if let Some(plugin) = &ch.plugin {
+                plugin.validate()?;
             }
             ch.envelope.validate()?;
             ch.synth.validate()?;
@@ -1349,7 +1443,8 @@ impl Song {
                 AutomationTarget::ChannelLevel { channel_id }
                 | AutomationTarget::ChannelPan { channel_id }
                 | AutomationTarget::SynthCutoff { channel_id }
-                | AutomationTarget::SynthResonance { channel_id } => {
+                | AutomationTarget::SynthResonance { channel_id }
+                | AutomationTarget::ChannelPluginParam { channel_id, .. } => {
                     if !channel_ids.contains(&channel_id) {
                         return Err("Automation clip references unknown channel".into());
                     }
@@ -1365,7 +1460,8 @@ impl Song {
                         return Err("Automation clip references unknown send track".into());
                     }
                 }
-                AutomationTarget::InsertParam { track_id, slot, .. } => {
+                AutomationTarget::InsertParam { track_id, slot, .. }
+                | AutomationTarget::InsertPluginParam { track_id, slot, .. } => {
                     if !track_ids.contains(&track_id) || usize::from(slot) >= effects::MAX_SLOTS {
                         return Err("Automation clip references invalid insert slot".into());
                     }
@@ -1418,6 +1514,11 @@ impl Song {
                 || ac.gain > MAX_FADER
                 || ac.fade_in_ms > 5000
                 || ac.fade_out_ms > 5000
+                || !ac.stretch_ratio.is_finite()
+                || !(stretch::MIN_STRETCH_RATIO..=stretch::MAX_STRETCH_RATIO)
+                    .contains(&ac.stretch_ratio)
+                || !(-stretch::MAX_PITCH_SEMITONES..=stretch::MAX_PITCH_SEMITONES)
+                    .contains(&ac.pitch_semitones)
             {
                 return Err("Invalid playlist audio clip".into());
             }
@@ -1433,7 +1534,8 @@ impl Song {
                 AutomationTarget::ChannelLevel { channel_id }
                 | AutomationTarget::ChannelPan { channel_id }
                 | AutomationTarget::SynthCutoff { channel_id }
-                | AutomationTarget::SynthResonance { channel_id } => {
+                | AutomationTarget::SynthResonance { channel_id }
+                | AutomationTarget::ChannelPluginParam { channel_id, .. } => {
                     if !channel_ids.contains(&channel_id) {
                         return Err("MIDI mapping references unknown channel".into());
                     }
@@ -1449,7 +1551,8 @@ impl Song {
                         return Err("MIDI mapping references unknown send track".into());
                     }
                 }
-                AutomationTarget::InsertParam { track_id, slot, .. } => {
+                AutomationTarget::InsertParam { track_id, slot, .. }
+                | AutomationTarget::InsertPluginParam { track_id, slot, .. } => {
                     if !track_ids.contains(&track_id) || usize::from(slot) >= effects::MAX_SLOTS {
                         return Err("MIDI mapping references invalid insert slot".into());
                     }
@@ -1531,10 +1634,37 @@ impl Song {
             fade_in_ms: 0,
             fade_out_ms: 0,
             muted: false,
+            stretch_mode: StretchMode::Off,
+            stretch_ratio: 1.0,
+            pitch_semitones: 0,
         });
         let end_bar = (start + length_ticks).div_ceil(TICKS_PER_BAR);
         self.bars = self.bars.max(end_bar.min(MAX_SONG_BARS));
         Some(clip_id)
+    }
+
+    pub fn fit_audio_clip_to_bars(&mut self, clip_id: u32, bars: usize) -> bool {
+        let Some(pos) = self.audio_clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let asset_id = self.audio_clips[pos].asset_id;
+        let Some(asset) = self.audio_asset(asset_id) else {
+            return false;
+        };
+        let src_secs = asset.duration_secs().max(0.01);
+        let target_bars = bars.clamp(1, MAX_SONG_BARS);
+        let target_secs = target_bars as f32 * 240. / f32::from(self.bpm.max(40));
+        let ratio =
+            (target_secs / src_secs).clamp(stretch::MIN_STRETCH_RATIO, stretch::MAX_STRETCH_RATIO);
+        let clip = &mut self.audio_clips[pos];
+        clip.stretch_mode = StretchMode::Stretch;
+        clip.stretch_ratio = ratio;
+        clip.offset_frames = 0;
+        let max_len = (MAX_SONG_BARS * TICKS_PER_BAR).saturating_sub(clip.start_tick);
+        clip.length_ticks = (target_bars * TICKS_PER_BAR).clamp(1, max_len.max(1));
+        let end_bar = (clip.start_tick + clip.length_ticks).div_ceil(TICKS_PER_BAR);
+        self.bars = self.bars.max(end_bar.min(MAX_SONG_BARS));
+        true
     }
 
     pub fn remove_audio_clip(&mut self, clip_id: u32) {
@@ -1568,10 +1698,19 @@ impl Song {
         let clamped_start = new_start_tick.min(orig_end_tick.saturating_sub(1));
         let delta_ticks = clamped_start as isize - orig_start_tick as isize;
         let ticks_per_sec = bpm * TICKS_PER_BAR as f64 / 240.;
-        let delta_frames = ((delta_ticks as f64 / ticks_per_sec) * asset_rate).round() as isize;
+        let clip = &mut self.audio_clips[pos];
+        let speed = if clip.stretch_mode == StretchMode::Stretch {
+            1.0 / f64::from(
+                clip.stretch_ratio
+                    .clamp(stretch::MIN_STRETCH_RATIO, stretch::MAX_STRETCH_RATIO),
+            )
+        } else {
+            1.0
+        };
+        let delta_frames =
+            ((delta_ticks as f64 / ticks_per_sec) * asset_rate * speed).round() as isize;
         let new_offset = (orig_offset_frames as isize + delta_frames)
             .clamp(0, asset_frames.saturating_sub(1) as isize) as usize;
-        let clip = &mut self.audio_clips[pos];
         clip.start_tick = clamped_start;
         clip.length_ticks = orig_end_tick.saturating_sub(clamped_start).max(1);
         clip.offset_frames = new_offset;
@@ -1603,6 +1742,16 @@ impl Song {
                 if let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel_id) {
                     ch.synth.filter.resonance = auto_res_value(n).round().clamp(0., 90.) as u8;
                     return true;
+                }
+            }
+            AutomationTarget::ChannelPluginParam {
+                channel_id,
+                param_id,
+            } => {
+                if let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel_id)
+                    && let Some(spec) = ch.plugin.as_mut()
+                {
+                    return spec.set_param_normalized(param_id, n);
                 }
             }
             AutomationTarget::TrackLevel { track_id } => {
@@ -1680,6 +1829,18 @@ impl Song {
                         }
                         _ => {}
                     }
+                }
+            }
+            AutomationTarget::InsertPluginParam {
+                track_id,
+                slot,
+                param_id,
+            } => {
+                if let Some(trk) = self.mixer_tracks.iter_mut().find(|t| t.id == track_id)
+                    && let Some(ins) = trk.inserts.slots.get_mut(usize::from(slot))
+                    && let effects::Effect::Plugin(spec) = &mut ins.effect
+                {
+                    return spec.set_param_normalized(param_id, n);
                 }
             }
             AutomationTarget::MasterLevel => {
@@ -1971,6 +2132,193 @@ impl Song {
         };
         self.channels.push(ch);
         Some(idx)
+    }
+
+    pub fn add_plugin_channel(&mut self, spec: PluginSpec) -> Option<usize> {
+        if self.channels.len() >= MAX_CHANNELS || spec.validate().is_err() {
+            return None;
+        }
+        let id = self.alloc_id();
+        let idx = self.channels.len();
+        let mut ch = Channel::new(id, Generator::Plugin);
+        ch.name = spec.name.chars().take(28).collect();
+        ch.plugin = Some(spec);
+        ch.mixer_track = if self.mixer_tracks.len() < MAX_MIXER_TRACKS {
+            let trk_id = self.alloc_id();
+            self.mixer_tracks
+                .push(MixerTrack::new(trk_id, ch.name.clone(), ch.color));
+            trk_id
+        } else {
+            self.mixer_tracks[0].id
+        };
+        self.channels.push(ch);
+        Some(idx)
+    }
+
+    pub fn auto_slice_channel(&mut self, channel_idx: usize) -> usize {
+        let Some(ch) = self.channels.get_mut(channel_idx) else {
+            return 0;
+        };
+        let Some(sample) = &ch.sample else {
+            return 0;
+        };
+        let slices =
+            slicer::detect_transients(sample, ch.slicer.sensitivity, ch.slicer.min_slice_ms);
+        let count = slices.len();
+        ch.slicer.slices = slices;
+        ch.slicer.enabled = count > 0;
+        count
+    }
+
+    pub fn add_slice_marker(&mut self, channel_idx: usize, frame: usize) -> Option<usize> {
+        let ch = self.channels.get_mut(channel_idx)?;
+        let sample = ch.sample.as_ref()?;
+        if ch.slicer.slices.len() >= slicer::MAX_SLICES {
+            return None;
+        }
+        let clamped = frame.clamp(sample.start, sample.end.saturating_sub(1));
+        if ch.slicer.slices.iter().any(|s| s.start == clamped) {
+            return None;
+        }
+        ch.slicer.slices.push(SliceMarker::new(clamped));
+        ch.slicer.slices.sort_by_key(|s| s.start);
+        ch.slicer.enabled = true;
+        ch.slicer.slices.iter().position(|s| s.start == clamped)
+    }
+
+    pub fn move_slice_marker(&mut self, channel_idx: usize, slice_idx: usize, frame: usize) {
+        let Some(ch) = self.channels.get_mut(channel_idx) else {
+            return;
+        };
+        let Some(sample) = &ch.sample else {
+            return;
+        };
+        if slice_idx >= ch.slicer.slices.len() {
+            return;
+        }
+        let min_f = if slice_idx == 0 {
+            sample.start
+        } else {
+            ch.slicer.slices[slice_idx - 1].start.saturating_add(1)
+        };
+        let max_f = if slice_idx + 1 < ch.slicer.slices.len() {
+            ch.slicer.slices[slice_idx + 1].start.saturating_sub(1)
+        } else {
+            sample.end.saturating_sub(1)
+        };
+        if min_f > max_f {
+            return;
+        }
+        let next = frame.clamp(min_f, max_f);
+        ch.slicer.slices[slice_idx].start = next;
+        if let Some(end) = ch.slicer.slices[slice_idx].end
+            && end <= next
+        {
+            ch.slicer.slices[slice_idx].end = None;
+        }
+    }
+
+    pub fn delete_slice_marker(&mut self, channel_idx: usize, slice_idx: usize) {
+        let Some(ch) = self.channels.get_mut(channel_idx) else {
+            return;
+        };
+        if slice_idx < ch.slicer.slices.len() {
+            ch.slicer.slices.remove(slice_idx);
+        }
+    }
+
+    pub fn snap_slices_zero_crossing(&mut self, channel_idx: usize) {
+        let Some(ch) = self.channels.get_mut(channel_idx) else {
+            return;
+        };
+        let Some(sample) = &ch.sample else {
+            return;
+        };
+        let win = (sample.rate as usize / 200).max(64);
+        let mut prev: Option<usize> = None;
+        for s in &mut ch.slicer.slices {
+            let mut snapped = slicer::snap_to_zero_crossing(sample, s.start, win);
+            if let Some(p) = prev
+                && snapped <= p
+            {
+                snapped = (p + 1).min(sample.end.saturating_sub(1));
+            }
+            if snapped < sample.end {
+                s.start = snapped;
+                if let Some(end) = s.end
+                    && end <= snapped
+                {
+                    s.end = None;
+                }
+                prev = Some(snapped);
+            }
+        }
+    }
+
+    /// Map detected slices sequentially onto pattern notes fitted across `fit_bars`.
+    pub fn dump_slicer_to_pattern(
+        &mut self,
+        channel_idx: usize,
+        pattern_idx: usize,
+        fit_bars: usize,
+    ) -> usize {
+        let Some(ch) = self.channels.get(channel_idx) else {
+            return 0;
+        };
+        let Some(sample) = &ch.sample else {
+            return 0;
+        };
+        let ch_id = ch.id;
+        let root = ch.slicer.root_note;
+        let slices = ch.slicer.slices.clone();
+        let region_len = sample.end.saturating_sub(sample.start).max(1);
+        let sample_start = sample.start;
+        let slicer_cfg = ch.slicer.clone();
+        let sample_clone = sample.clone();
+        if slices.is_empty() || pattern_idx >= self.patterns.len() {
+            return 0;
+        }
+        let target_bars = fit_bars.clamp(1, MAX_PATTERN_BARS);
+        let pat = &mut self.patterns[pattern_idx];
+        pat.bars = pat.bars.max(target_bars);
+        let total_ticks = (target_bars * TICKS_PER_BAR) as u32;
+        let notes = pat.notes_mut(ch_id);
+        notes.clear();
+        let mut placed = 0usize;
+        for (i, _slice) in slices.iter().enumerate() {
+            let pitch = root.saturating_add(i as u8);
+            if pitch > MAX_PITCH {
+                break;
+            }
+            let Some((s_start, s_end)) = slicer_cfg.slice_bounds(&sample_clone, i) else {
+                continue;
+            };
+            let rel_start = ((s_start.saturating_sub(sample_start)) as f64 / region_len as f64)
+                * f64::from(total_ticks);
+            let rel_end = ((s_end.saturating_sub(sample_start)) as f64 / region_len as f64)
+                * f64::from(total_ticks);
+            let tick = (rel_start.round() as u32).min(total_ticks.saturating_sub(1));
+            let next_tick = if i + 1 < slices.len() {
+                (rel_end.round() as u32).clamp(tick.saturating_add(1), total_ticks)
+            } else {
+                total_ticks
+            };
+            let length = next_tick.saturating_sub(tick).max(1);
+            notes.push(Note {
+                tick,
+                pitch,
+                length,
+                velocity: 100,
+                pan: 0,
+                slide: false,
+            });
+            placed += 1;
+        }
+        if let Some(ch_mut) = self.channels.get_mut(channel_idx) {
+            ch_mut.slicer.enabled = true;
+            ch_mut.slicer.fit_bars = target_bars as u8;
+        }
+        placed
     }
 
     pub fn clone_channel(&mut self, index: usize) -> Option<usize> {
@@ -2619,8 +2967,43 @@ impl Song {
     pub fn preview(&self, index: usize, pitch: u8) -> Vec<[f32; 2]> {
         let ch = &self.channels[index];
         if let Some(source) = &ch.sample {
+            if ch.slicer.enabled && !ch.slicer.slices.is_empty() {
+                let idx = (i32::from(pitch) - i32::from(ch.slicer.root_note))
+                    .clamp(0, ch.slicer.slices.len() as i32 - 1) as usize;
+                let Some((s_start, s_end)) = ch.slicer.slice_bounds(source, idx) else {
+                    return Vec::new();
+                };
+                let slice = &ch.slicer.slices[idx];
+                let width = s_end - s_start;
+                let speed = source.speed_for(f32::from(ch.tune) + f32::from(slice.pitch));
+                let total = ((width as f64 / speed).ceil() as usize).max(1);
+                let gain = fader_to_gain(slice.gain);
+                let declick = (f32::from(ch.slicer.declick_ms) * 48.).max(0.);
+                return (0..total)
+                    .map(|f| {
+                        let pos = f as f64 * speed;
+                        let abs_pos = if slice.reverse {
+                            (s_end as f64 - 1. - pos).max(s_start as f64)
+                        } else {
+                            (s_start as f64 + pos).min(s_end as f64 - 1.)
+                        };
+                        let raw = source.sample_at_abs_pos(abs_pos);
+                        let env = if declick <= 0. {
+                            1.
+                        } else {
+                            (f as f32 / declick)
+                                .min(total.saturating_sub(f + 1) as f32 / declick)
+                                .min(1.)
+                        };
+                        [raw[0] * gain * env, raw[1] * gain * env]
+                    })
+                    .collect();
+            }
             let semis = i32::from(ch.tune) + i32::from(pitch) - i32::from(ROOT_PITCH);
             return source.play(semis, usize::MAX);
+        }
+        if ch.generator == Generator::Plugin {
+            return Vec::new();
         }
         if ch.generator == Generator::Synth {
             let mut voice = SynthVoice::new(ch.synth, &ch.envelope, pitch, ch.tune, RATE / 3);
@@ -2653,6 +3036,8 @@ impl Song {
             };
             let semis = i32::from(ch.tune) + i32::from(note.pitch) - i32::from(ROOT_PITCH);
             source.play(semis, limit)
+        } else if ch.generator == Generator::Plugin {
+            Vec::new()
         } else if ch.generator == Generator::Synth {
             let mut voice = SynthVoice::new(
                 ch.synth,
@@ -2717,18 +3102,53 @@ impl Song {
         samples
     }
 
+    pub fn has_active_plugins(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.generator == Generator::Plugin && c.sample.is_none() && c.plugin.is_some())
+            || self.mixer_tracks.iter().any(|t| {
+                !t.inserts.bypass
+                    && t.inserts
+                        .slots
+                        .iter()
+                        .any(|s| !s.bypass && matches!(s.effect, effects::Effect::Plugin(_)))
+            })
+            || (!self.master_inserts.bypass
+                && self
+                    .master_inserts
+                    .slots
+                    .iter()
+                    .any(|s| !s.bypass && matches!(s.effect, effects::Effect::Plugin(_))))
+    }
+
     pub fn render(&self, pattern_idx: Option<usize>) -> Vec<f32> {
         self.mix(pattern_idx).samples
     }
 
+    pub fn render_stereo_with_plugins(
+        &self,
+        pattern_idx: Option<usize>,
+        plugins: Option<&mut dyn plugin::PluginProcessor>,
+    ) -> Vec<f32> {
+        self.mix_inner(pattern_idx, false, plugins).0.samples
+    }
+
     /// Meter windows use the same sample positions as the rendered transport.
     pub fn mix(&self, pattern_idx: Option<usize>) -> Mix {
-        self.mix_inner(pattern_idx, false).0
+        self.mix_inner(pattern_idx, false, None).0
     }
 
     /// Render post-insert, post-fader mixer track stems (and optionally the soft-limited master).
     pub fn render_stems(&self, include_master: bool) -> Vec<StemRender> {
-        let (mix, mut stems) = self.mix_inner(None, true);
+        self.render_stems_with_plugins(include_master, None)
+    }
+
+    pub fn render_stems_with_plugins(
+        &self,
+        include_master: bool,
+        plugins: Option<&mut dyn plugin::PluginProcessor>,
+    ) -> Vec<StemRender> {
+        let (mix, mut stems) = self.mix_inner(None, true, plugins);
         if include_master {
             stems.insert(
                 0,
@@ -2742,7 +3162,133 @@ impl Song {
         stems
     }
 
-    fn mix_inner(&self, pattern_idx: Option<usize>, capture_stems: bool) -> (Mix, Vec<StemRender>) {
+    #[allow(clippy::too_many_arguments)]
+    fn render_plugin_channel_offline(
+        &self,
+        ch_idx: usize,
+        active_clips: &[Clip],
+        song_ticks: usize,
+        bar: usize,
+        len: usize,
+        use_auto: bool,
+        plugins: &mut dyn plugin::PluginProcessor,
+    ) -> Option<Vec<[f32; 2]>> {
+        let ch = &self.channels[ch_idx];
+        let base_spec = ch.plugin.as_ref()?;
+        let mut events: Vec<(usize, plugin::PluginNoteEvent)> = Vec::new();
+        for clip in active_clips {
+            let Some(pat) = self.pattern_by_id(clip.pattern_id) else {
+                continue;
+            };
+            let notes = pat.notes(ch.id);
+            if notes.is_empty() {
+                continue;
+            }
+            let pat_ticks = pat.ticks();
+            let clip_start_tick = clip.start_step * TICKS_PER_STEP;
+            let clip_end_tick = (clip.start_step + clip.length_steps)
+                .min(song_ticks / TICKS_PER_STEP)
+                * TICKS_PER_STEP;
+            let clip_offset_tick = clip.offset_steps * TICKS_PER_STEP;
+            let clip_len_ticks = clip_end_tick.saturating_sub(clip_start_tick);
+            let mut base = 0usize;
+            while base < clip_len_ticks + clip_offset_tick {
+                for &n in notes {
+                    let rel = base as isize + n.tick as isize - clip_offset_tick as isize;
+                    if rel >= 0 && (rel as usize) < clip_len_ticks {
+                        let start_tick = (clip_start_tick + rel as usize).min(song_ticks);
+                        let end_tick = (start_tick + n.length as usize)
+                            .min(clip_end_tick)
+                            .min(song_ticks);
+                        let sf = tick_frame(bar, self.swing, start_tick).min(len.saturating_sub(1));
+                        let ef = tick_frame(bar, self.swing, end_tick).min(len.saturating_sub(1));
+                        events.push((
+                            sf,
+                            plugin::PluginNoteEvent {
+                                frame_offset: 0,
+                                pitch: n.pitch,
+                                velocity: n.velocity,
+                                is_note_on: true,
+                            },
+                        ));
+                        events.push((
+                            ef,
+                            plugin::PluginNoteEvent {
+                                frame_offset: 0,
+                                pitch: n.pitch,
+                                velocity: 0,
+                                is_note_on: false,
+                            },
+                        ));
+                    }
+                }
+                base += pat_ticks;
+            }
+        }
+        events.sort_by_key(|(f, ev)| (*f, ev.is_note_on));
+        let mut out = vec![[0f32; 2]; len];
+        let mut cursor = 0usize;
+        let mut ev_idx = 0usize;
+        let has_plg_auto = use_auto && self.auto_clips.iter().any(|c| {
+            !c.muted
+                && matches!(
+                    c.target,
+                    AutomationTarget::ChannelPluginParam { channel_id, .. } if channel_id == ch.id
+                )
+        });
+        let mut blk_notes = Vec::with_capacity(8);
+        while cursor < len {
+            let end = (cursor + realtime::BLOCK).min(len);
+            blk_notes.clear();
+            while ev_idx < events.len() && events[ev_idx].0 < end {
+                let (f, mut ev) = events[ev_idx];
+                ev.frame_offset = f.saturating_sub(cursor) as u32;
+                blk_notes.push(ev);
+                ev_idx += 1;
+            }
+            if has_plg_auto {
+                let tick = (cursor as f32 / bar as f32) * TICKS_PER_BAR as f32;
+                let mut spec = base_spec.clone();
+                for clip in &self.auto_clips {
+                    if let AutomationTarget::ChannelPluginParam {
+                        channel_id,
+                        param_id,
+                    } = clip.target
+                        && channel_id == ch.id
+                        && let Some(val) = clip.eval_at_tick(tick)
+                    {
+                        spec.set_param_normalized(param_id, val);
+                    }
+                }
+                plugins.process_instrument(
+                    ch.id,
+                    &spec,
+                    self.bpm,
+                    true,
+                    &blk_notes,
+                    &mut out[cursor..end],
+                );
+            } else {
+                plugins.process_instrument(
+                    ch.id,
+                    base_spec,
+                    self.bpm,
+                    true,
+                    &blk_notes,
+                    &mut out[cursor..end],
+                );
+            }
+            cursor = end;
+        }
+        Some(out)
+    }
+
+    fn mix_inner(
+        &self,
+        pattern_idx: Option<usize>,
+        capture_stems: bool,
+        mut plugins: Option<&mut dyn plugin::PluginProcessor>,
+    ) -> (Mix, Vec<StemRender>) {
         let count_bars = if let Some(idx) = pattern_idx {
             self.patterns.get(idx).map_or(1, |p| p.bars)
         } else {
@@ -2829,9 +3375,22 @@ impl Song {
                         !c.muted
                             && matches!(
                                 c.target,
-                                AutomationTarget::InsertParam { track_id, .. } if track_id == id
+                                AutomationTarget::InsertParam { track_id, .. }
+                                | AutomationTarget::InsertPluginParam { track_id, .. }
+                                if track_id == id
                             )
                     })
+            })
+            .collect();
+        let trk_has_plugin_insert: Vec<bool> = self
+            .mixer_tracks
+            .iter()
+            .map(|t| {
+                !t.inserts.bypass
+                    && t.inserts
+                        .slots
+                        .iter()
+                        .any(|s| !s.bypass && matches!(s.effect, effects::Effect::Plugin(_)))
             })
             .collect();
 
@@ -2916,6 +3475,9 @@ impl Song {
                                    dst_buf: &mut Option<Vec<[f32; 2]>>,
                                    scratch: &mut [[f32; 2]]| {
             let ch = &self.channels[ch_idx];
+            if ch.generator == Generator::Plugin && ch.sample.is_none() {
+                return;
+            }
             let ch_has_level_auto = use_auto
                 && self.auto_clips.iter().any(|c| {
                     !c.muted && c.target == AutomationTarget::ChannelLevel { channel_id: ch.id }
@@ -2968,6 +3530,7 @@ impl Song {
 
             let needs_stateful = ch.generator == Generator::Synth
                 || ch.envelope.enabled
+                || (ch.sample.is_some() && ch.slicer.enabled)
                 || has_choke
                 || has_advanced
                 || ch_has_synth_auto;
@@ -3167,7 +3730,38 @@ impl Song {
 
             let mut buf = track_bufs[trk_idx].take();
             for &ch_idx in &ch_by_track[trk_idx] {
-                render_channel_into(ch_idx, &mut buf, &mut scratch);
+                let ch = &self.channels[ch_idx];
+                if ch.generator == Generator::Plugin && ch.sample.is_none() {
+                    let ch_has_level_auto = use_auto
+                        && self.auto_clips.iter().any(|c| {
+                            !c.muted
+                                && c.target == AutomationTarget::ChannelLevel { channel_id: ch.id }
+                        });
+                    if ch.mute || (any_ch_solo && !ch.solo) || (ch.level == 0 && !ch_has_level_auto)
+                    {
+                        continue;
+                    }
+                    if let Some(ref mut proc_ref) = plugins
+                        && let Some(rendered) = self.render_plugin_channel_offline(
+                            ch_idx,
+                            &active_clips,
+                            song_ticks,
+                            bar,
+                            len,
+                            use_auto,
+                            *proc_ref,
+                        )
+                    {
+                        let base_gains = pan_gains(ch.pan).map(|g| g * fader_to_gain(ch.level));
+                        let target = buf.get_or_insert_with(|| vec![[0.; 2]; len]);
+                        for (dst, s) in target.iter_mut().zip(&rendered) {
+                            dst[0] += s[0] * base_gains[0];
+                            dst[1] += s[1] * base_gains[1];
+                        }
+                    }
+                } else {
+                    render_channel_into(ch_idx, &mut buf, &mut scratch);
+                }
             }
             for &ac_idx in &ac_by_track[trk_idx] {
                 let ac = &self.audio_clips[ac_idx];
@@ -3181,10 +3775,28 @@ impl Song {
                 }
                 let total_frames = clip_end - clip_start;
                 let target = buf.get_or_insert_with(|| vec![[0.; 2]; len]);
-                for (rel, dst) in target[clip_start..clip_end].iter_mut().enumerate() {
-                    let s = audio_clip_frame(asset, ac, rel, total_frames);
-                    dst[0] += s[0];
-                    dst[1] += s[1];
+                if ac.stretch_mode == StretchMode::Stretch
+                    && ((ac.stretch_ratio - 1.0).abs() >= 1e-4 || ac.pitch_semitones != 0)
+                {
+                    let stretched =
+                        stretch::stretch_asset(asset, ac.stretch_ratio, ac.pitch_semitones);
+                    for (rel, dst) in target[clip_start..clip_end].iter_mut().enumerate() {
+                        let s = stretch::audio_clip_frame_stretched(
+                            &stretched,
+                            ac,
+                            asset.rate,
+                            rel,
+                            total_frames,
+                        );
+                        dst[0] += s[0];
+                        dst[1] += s[1];
+                    }
+                } else {
+                    for (rel, dst) in target[clip_start..clip_end].iter_mut().enumerate() {
+                        let s = audio_clip_frame(asset, ac, rel, total_frames);
+                        dst[0] += s[0];
+                        dst[1] += s[1];
+                    }
                 }
             }
 
@@ -3194,14 +3806,20 @@ impl Song {
             };
             let sc_in = sc_bufs[trk_idx].take();
 
-            let use_stateful_chain =
-                (trk_needs_sc[trk_idx] && sc_in.is_some()) || trk_has_auto_insert[trk_idx];
+            let use_stateful_chain = (trk_needs_sc[trk_idx] && sc_in.is_some())
+                || trk_has_auto_insert[trk_idx]
+                || trk_has_plugin_insert[trk_idx];
             if trk.inserts.active() {
                 if use_stateful_chain {
                     let mut state = effects::ChainState::from_chain(&trk.inserts);
                     let mut overrides: [(usize, u8, f32); effects::MAX_SLOTS * 2] =
                         [(0, 0, 0.); effects::MAX_SLOTS * 2];
-                    for pass in 0..2 {
+                    let passes = if trk_has_plugin_insert[trk_idx] {
+                        1..2
+                    } else {
+                        0..2
+                    };
+                    for pass in passes {
                         let mut cursor = 0usize;
                         while cursor < len {
                             let end = (cursor + realtime::BLOCK).min(len);
@@ -3231,24 +3849,55 @@ impl Song {
                                 }
                             }
                             let sc_slice = sc_in.as_deref().map(|s| &s[cursor..end]);
-                            if pass == 0 {
-                                let mut tmp = data[cursor..end].to_vec();
-                                state.process_block_ex(
-                                    &trk.inserts,
-                                    self.bpm,
-                                    &mut tmp,
-                                    sc_slice,
-                                    &overrides[..ov_len],
-                                );
+                            let mut tmp = if pass == 0 {
+                                data[cursor..end].to_vec()
                             } else {
-                                state.process_block_ex(
-                                    &trk.inserts,
-                                    self.bpm,
-                                    &mut data[cursor..end],
-                                    sc_slice,
-                                    &overrides[..ov_len],
-                                );
-                            }
+                                Vec::new()
+                            };
+                            let target_slice = if pass == 0 {
+                                &mut tmp[..]
+                            } else {
+                                &mut data[cursor..end]
+                            };
+                            state.process_block_with_plugins(
+                                &trk.inserts,
+                                self.bpm,
+                                target_slice,
+                                sc_slice,
+                                &overrides[..ov_len],
+                                |slot_idx, base_spec, blk| {
+                                    if pass == 0 {
+                                        return;
+                                    }
+                                    let Some(ref mut proc_ref) = plugins else {
+                                        return;
+                                    };
+                                    let binding_id =
+                                        plugin::track_insert_binding_id(trk.id, slot_idx);
+                                    if trk_has_auto_insert[trk_idx] {
+                                        let mut spec = base_spec.clone();
+                                        for clip in &self.auto_clips {
+                                            if let AutomationTarget::InsertPluginParam {
+                                                track_id,
+                                                slot,
+                                                param_id,
+                                            } = clip.target
+                                                && track_id == trk.id
+                                                && usize::from(slot) == slot_idx
+                                                && let Some(val) = clip.eval_at_tick(tick)
+                                            {
+                                                spec.set_param_normalized(param_id, val);
+                                            }
+                                        }
+                                        proc_ref
+                                            .process_effect(binding_id, &spec, self.bpm, true, blk);
+                                    } else {
+                                        proc_ref.process_effect(
+                                            binding_id, base_spec, self.bpm, true, blk,
+                                        );
+                                    }
+                                },
+                            );
                             cursor = end;
                         }
                     }
@@ -3393,8 +4042,42 @@ impl Song {
             }
         }
 
-        self.master_inserts
-            .process(mix.as_chunks_mut::<2>().0, self.bpm);
+        let master_has_plugin = !self.master_inserts.bypass
+            && self
+                .master_inserts
+                .slots
+                .iter()
+                .any(|s| !s.bypass && matches!(s.effect, effects::Effect::Plugin(_)));
+        if master_has_plugin && plugins.is_some() {
+            let mut state = effects::ChainState::from_chain(&self.master_inserts);
+            let mix_frames = mix.as_chunks_mut::<2>().0;
+            let mut cursor = 0usize;
+            while cursor < len {
+                let end = (cursor + realtime::BLOCK).min(len);
+                state.process_block_with_plugins(
+                    &self.master_inserts,
+                    self.bpm,
+                    &mut mix_frames[cursor..end],
+                    None,
+                    &[],
+                    |slot_idx, base_spec, blk| {
+                        if let Some(ref mut proc_ref) = plugins {
+                            proc_ref.process_effect(
+                                plugin::master_insert_binding_id(slot_idx),
+                                base_spec,
+                                self.bpm,
+                                true,
+                                blk,
+                            );
+                        }
+                    },
+                );
+                cursor = end;
+            }
+        } else {
+            self.master_inserts
+                .process(mix.as_chunks_mut::<2>().0, self.bpm);
+        }
         let has_master_auto = use_auto
             && self
                 .auto_clips

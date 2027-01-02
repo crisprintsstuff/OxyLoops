@@ -206,6 +206,28 @@ impl Sample {
         Ok(sample)
     }
 
+    pub fn from_pcm_i16(
+        name: String,
+        rate: u32,
+        channels: u16,
+        pcm: Vec<i16>,
+    ) -> Result<Self, String> {
+        let frames = pcm.len() / channels.max(1) as usize;
+        let sample = Self {
+            name,
+            rate,
+            channels,
+            source: Source::new(pcm),
+            start: 0,
+            end: frames,
+            reverse: false,
+            fade_in: 0,
+            fade_out: 0,
+        };
+        sample.validate()?;
+        Ok(sample)
+    }
+
     pub fn to_wav(&self) -> Result<Vec<u8>, String> {
         encode_wav_pcm(self.rate, self.channels, &self.source.0.pcm)
     }
@@ -257,6 +279,38 @@ impl Sample {
         let width = self.end - self.start;
         let frames = limit.min((width as f64 / speed).ceil() as usize);
         (speed, frames)
+    }
+
+    pub(crate) fn mono_at(&self, frame: usize) -> f32 {
+        let total = self.frames();
+        if total == 0 {
+            return 0.;
+        }
+        let idx = frame.min(total - 1);
+        let ch = self.channels as usize;
+        if ch == 1 {
+            f32::from(self.source.0.pcm[idx]) / 32768.
+        } else {
+            let l = f32::from(self.source.0.pcm[idx * ch]) / 32768.;
+            let r = f32::from(self.source.0.pcm[idx * ch + 1]) / 32768.;
+            0.5 * (l + r)
+        }
+    }
+
+    pub(crate) fn sample_at_abs_pos(&self, abs_pos: f64) -> [f32; 2] {
+        let total = self.frames();
+        if total == 0 {
+            return [0.; 2];
+        }
+        let channels = self.channels as usize;
+        let read = |p: usize, ch: usize| {
+            f32::from(self.source.0.pcm[p * channels + ch.min(channels - 1)]) / 32768.
+        };
+        let pos = abs_pos.clamp(0., (total - 1) as f64);
+        let a = (pos as usize).min(total - 1);
+        let b = (a + 1).min(total - 1);
+        let t = pos.fract() as f32;
+        std::array::from_fn(|ch| read(a, ch) * (1. - t) + read(b, ch) * t)
     }
 
     pub fn sample_at_pos(&self, pos: f64) -> [f32; 2] {
