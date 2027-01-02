@@ -5,10 +5,7 @@ impl Studio {
     pub(super) fn sampler(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("Instrument");
-            ui.colored_label(
-                DIM,
-                "  /  Sampler, DAHDSR envelope, choke groups & 3-Osc Synth",
-            );
+            ui.colored_label(DIM, "  /  Sampler, Slicer, DAHDSR, 3-Osc Synth & Plugins");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(accent("Import WAV…", LIME)).clicked()
                     && let Some(path) = rfd::FileDialog::new()
@@ -22,10 +19,14 @@ impl Studio {
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
             for (i, ch) in self.song.channels.iter().enumerate() {
-                let title = if ch.sample.is_some() {
+                let title = if ch.sample.is_some() && ch.slicer.enabled {
+                    format!("{}  SL", ch.name)
+                } else if ch.sample.is_some() {
                     format!("{}  •", ch.name)
                 } else if ch.generator == Generator::Synth {
                     format!("{}  ~", ch.name)
+                } else if ch.generator == Generator::Plugin {
+                    format!("{}  P", ch.name)
                 } else {
                     ch.name.clone()
                 };
@@ -101,6 +102,10 @@ impl Studio {
                 self.synth_editor(ui, index);
                 return;
             }
+            if ch_gen == Generator::Plugin {
+                self.plugin_instrument_editor(ui, index);
+                return;
+            }
             Frame::new().fill(BG).corner_radius(8.).show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), 276.));
                 ui.vertical_centered(|ui| {
@@ -115,6 +120,15 @@ impl Studio {
                     ui.colored_label(DIM, "Your notes and linked patterns stay in place.");
                 });
             });
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.slicer_mode, false, "Sampler");
+            ui.selectable_value(&mut self.slicer_mode, true, "Slicer");
+        });
+        ui.add_space(6.);
+        if self.slicer_mode {
+            self.slicer_editor(ui, index, ch_color);
             return;
         }
         let phase = self.audio.preview_phase();
@@ -264,6 +278,11 @@ impl Studio {
         );
         if remove {
             ch.sample = None;
+            ch.slicer.slices.clear();
+            ch.slicer.enabled = false;
+            self.slicer_mode = false;
+            self.selected_slice = 0;
+            self.slice_drag = None;
             self.audio.stop();
         }
         if audition {

@@ -1,6 +1,6 @@
 use super::*;
 use oxyloops_song::{
-    MASTER_METER, MAX_SENDS,
+    MASTER_METER, MAX_SENDS, PluginKind, PluginSpec,
     effects::{BandKind, Chain, Effect, EqBand, Insert, MAX_SLOTS, parametric_eq_response_db},
     synth::FilterMode,
 };
@@ -171,6 +171,16 @@ impl Studio {
                     ui.add_space(4.);
                 }
 
+                let fx_catalog: Vec<PluginSpec> = self
+                    .plugin_host
+                    .catalog
+                    .iter()
+                    .filter(|p| p.descriptor.kind == PluginKind::Effect)
+                    .map(|p| p.descriptor.to_spec())
+                    .collect();
+                let mut add_plugin_fx: Option<PluginSpec> = None;
+                let mut show_plugin_panel = false;
+
                 let chain = match bus {
                     None => &mut self.song.master_inserts,
                     Some(i) => {
@@ -182,7 +192,7 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(3., 3.);
                     ui.spacing_mut().button_padding = vec2(4.5, 2.);
-                    for effect in Effect::DEFAULTS {
+                    for effect in Effect::defaults() {
                         if ui
                             .add_enabled(
                                 chain.slots.len() < MAX_SLOTS,
@@ -198,7 +208,31 @@ impl Studio {
                             });
                         }
                     }
+                    ui.add_enabled_ui(chain.slots.len() < MAX_SLOTS, |ui| {
+                        ui.menu_button("+ Plugin FX", |ui| {
+                            if fx_catalog.is_empty() {
+                                ui.colored_label(DIM, "No effect plugins discovered");
+                            }
+                            for candidate in &fx_catalog {
+                                let label =
+                                    format!("{} ({})", candidate.name, candidate.format.label());
+                                if ui.button(label).clicked() {
+                                    add_plugin_fx = Some(candidate.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
                 });
+                if let Some(spec) = add_plugin_fx
+                    && chain.slots.len() < MAX_SLOTS
+                {
+                    self.slot = chain.slots.len();
+                    chain.slots.push(Insert {
+                        bypass: false,
+                        effect: Effect::Plugin(spec),
+                    });
+                }
                 ui.add_space(5.);
                 if chain.slots.is_empty() {
                     ui.colored_label(
@@ -216,36 +250,71 @@ impl Studio {
                     );
                     return;
                 }
-                self.slot = self.slot.min(chain.slots.len() - 1);
+                let slot_count = chain.slots.len();
+                self.slot = self.slot.min(slot_count - 1);
 
                 ScrollArea::vertical()
                     .id_salt(("fx_scroll", bus_salt))
                     .max_height(ui.available_height().max(180.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        rows(ui, chain, &mut self.slot, color);
-                        ui.add_space(6.);
-                        if let Some(slot) = chain.slots.get_mut(self.slot) {
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(slot.effect.title()).color(color).size(14.5),
-                                );
-                                if slot.bypass || chain.bypass {
-                                    ui.colored_label(DIM, "Bypassed");
+                        {
+                            let chain = match bus {
+                                None => &mut self.song.master_inserts,
+                                Some(i) => {
+                                    let idx = i.min(self.song.mixer_tracks.len().saturating_sub(1));
+                                    &mut self.song.mixer_tracks[idx].inserts
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Reset").clicked() {
-                                        slot.effect = Effect::DEFAULTS
-                                            .into_iter()
-                                            .find(|e| e.title() == slot.effect.title())
-                                            .unwrap();
+                            };
+                            rows(ui, chain, &mut self.slot, color);
+                            ui.add_space(6.);
+                            if let Some(slot) = chain.slots.get_mut(self.slot) {
+                                ui.separator();
+                                let is_plugin = matches!(slot.effect, Effect::Plugin(_));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(slot.effect.display_title())
+                                            .color(color)
+                                            .size(14.5),
+                                    );
+                                    if slot.bypass || chain.bypass {
+                                        ui.colored_label(DIM, "Bypassed");
                                     }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Reset").clicked() {
+                                            match &mut slot.effect {
+                                                Effect::Plugin(spec) => {
+                                                    for p in &mut spec.params {
+                                                        p.value = p.default.clamp(p.min, p.max);
+                                                    }
+                                                }
+                                                other => {
+                                                    let kind = other.kind();
+                                                    if let Some(def) = Effect::defaults()
+                                                        .into_iter()
+                                                        .find(|e| e.kind() == kind)
+                                                    {
+                                                        *other = def;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
                                 });
-                            });
-                            let eq_band = &mut self.eq_band;
-                            ui.push_id((bus_salt, self.slot), |ui| {
-                                parameters(ui, &mut slot.effect, eq_band, color)
+                                if is_plugin {
+                                    show_plugin_panel = true;
+                                } else {
+                                    let eq_band = &mut self.eq_band;
+                                    ui.push_id((bus_salt, self.slot), |ui| {
+                                        parameters(ui, &mut slot.effect, eq_band, color)
+                                    });
+                                }
+                            }
+                        }
+                        if show_plugin_panel {
+                            let slot_idx = self.slot;
+                            ui.push_id((bus_salt, slot_idx, "plg_fx"), |ui| {
+                                self.plugin_fx_panel(ui, bus, slot_idx, color);
                             });
                         }
                     });
@@ -284,7 +353,7 @@ fn rows(ui: &mut Ui, chain: &mut Chain, selected: &mut usize, color: C) {
             {
                 slot.bypass = !enabled;
             }
-            let name = format!("{:02}  {}", i + 1, slot.effect.title());
+            let name = format!("{:02}  {}", i + 1, slot.effect.display_title());
             let button = if *selected == i {
                 accent(&name, color)
             } else {
@@ -640,5 +709,6 @@ fn parameters(ui: &mut Ui, effect: &mut Effect, eq_band: &mut usize, color: C) {
             slider(ui, "Feedback", feedback, 0..=85, "%");
             slider(ui, "Wet", mix, 0..=100, "%");
         }
+        Effect::Plugin(_) => {}
     }
 }

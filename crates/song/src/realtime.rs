@@ -2,14 +2,19 @@
 use crate::{
     AutomationTarget, Channel, Clip, Generator, Levels, MASTER_METER, MAX_AUDIO_CLIPS,
     MAX_CHANNELS, MAX_MIXER_TRACKS, MAX_PATTERNS, MAX_PITCH, MAX_SENDS, Note, ROOT_PITCH, Song,
-    TICKS_PER_BAR, TICKS_PER_STEP, ZERO_LEVELS, auto_cutoff_hz, auto_res_value,
+    StretchMode, StretchedAudio, TICKS_PER_BAR, TICKS_PER_STEP, ZERO_LEVELS, auto_cutoff_hz,
+    auto_res_value,
     effects::{Chain, ChainState, DelayState, EffectKind, MAX_SLOTS, ReverbState},
     fader_to_gain, normalized_to_fader_gain, pan_gains_f32,
+    plugin::{
+        MAX_RT_NOTES, PluginNoteEvent, PluginRtBridge, channel_binding_id,
+        master_insert_binding_id, track_insert_binding_id,
+    },
     synth::{CHOKE_FADE_FRAMES, EnvelopeState, SynthVoice, pan_gains},
     tick_frame, tone_params, tone_sample,
 };
 use oxyloops_engine::{DrumVoice, RATE, frames};
-use std::array;
+use std::{array, collections::HashMap, sync::Arc};
 
 pub const BLOCK: usize = 256;
 pub const MAX_VOICES: usize = 64;
@@ -311,11 +316,12 @@ impl Command {
     }
 }
 
-/// Pre-allocated song snapshot and insert buffers ready to swap into `LiveEngine`.
-/// Retired buffers are returned inside `trash_*` so the audio callback never drops memory.
+/// Pre-allocated song snapshot, stretched audio buffers, and insert buffers ready to swap
+/// into `LiveEngine`. Retired buffers leave inside `update` so the audio callback never drops memory.
 pub struct PreparedUpdate {
     pub song: Song,
     pub routing: RoutingTable,
+    pub stretched_clips: Vec<Option<Arc<StretchedAudio>>>,
     pub new_delays: Vec<DelayState>,
     pub trash_delays: Vec<DelayState>,
     pub new_reverbs: Vec<ReverbState>,
@@ -323,16 +329,60 @@ pub struct PreparedUpdate {
     pub applied_kinds: SongKinds,
 }
 
-/// Tracks the last insert topology confirmed by `LiveEngine` so the worker allocates
-/// only newly-added delay/reverb lines and avoids dropping anything on the audio thread.
+type StretchCacheKey = (u32, usize, u32, u32, i8);
+
+fn build_stretched_clips(
+    song: &Song,
+    routing: &RoutingTable,
+    cache: &mut HashMap<StretchCacheKey, Arc<StretchedAudio>>,
+) -> Vec<Option<Arc<StretchedAudio>>> {
+    let mut out = vec![None; MAX_AUDIO_CLIPS];
+    for (r_i, slot) in out.iter_mut().enumerate().take(routing.audio_clip_len) {
+        let (ac_idx, asset_idx, _) = routing.audio_clips[r_i];
+        let (Some(ac), Some(asset)) = (
+            song.audio_clips.get(ac_idx),
+            song.audio_assets.get(asset_idx),
+        ) else {
+            continue;
+        };
+        if ac.stretch_mode == StretchMode::Stretch
+            && ((ac.stretch_ratio - 1.0).abs() >= 1e-4 || ac.pitch_semitones != 0)
+        {
+            let key: StretchCacheKey = (
+                asset.id,
+                asset.frames(),
+                asset.rate,
+                ac.stretch_ratio.to_bits(),
+                ac.pitch_semitones,
+            );
+            if let Some(hit) = cache.get(&key) {
+                *slot = Some(hit.clone());
+            } else {
+                let built =
+                    crate::stretch::stretch_asset(asset, ac.stretch_ratio, ac.pitch_semitones);
+                if cache.len() >= 32 {
+                    cache.clear();
+                }
+                cache.insert(key, built.clone());
+                *slot = Some(built);
+            }
+        }
+    }
+    out
+}
+
+/// Tracks the last insert topology confirmed by `LiveEngine` and caches WSOLA stretched
+/// audio clips so the worker allocates off the audio thread.
 pub struct UpdatePreparer {
     confirmed_kinds: SongKinds,
+    stretch_cache: HashMap<StretchCacheKey, Arc<StretchedAudio>>,
 }
 
 impl UpdatePreparer {
     pub fn new(initial: &Song) -> Self {
         Self {
             confirmed_kinds: song_kinds(initial),
+            stretch_cache: HashMap::new(),
         }
     }
 
@@ -340,7 +390,7 @@ impl UpdatePreparer {
         self.confirmed_kinds = applied;
     }
 
-    pub fn prepare(&self, song: Song) -> PreparedUpdate {
+    pub fn prepare(&mut self, song: Song) -> PreparedUpdate {
         let next = song_kinds(&song);
         let mut need_delays = 0usize;
         let mut need_reverbs = 0usize;
@@ -356,10 +406,12 @@ impl UpdatePreparer {
             }
         }
         let routing = RoutingTable::build(&song);
+        let stretched_clips = build_stretched_clips(&song, &routing, &mut self.stretch_cache);
         let max_trash = MAX_SLOTS * (MAX_MIXER_TRACKS + 1);
         PreparedUpdate {
             song,
             routing,
+            stretched_clips,
             new_delays: (0..need_delays).map(|_| DelayState::new_live()).collect(),
             trash_delays: Vec::with_capacity(max_trash),
             new_reverbs: (0..need_reverbs).map(|_| ReverbState::new()).collect(),
@@ -407,31 +459,48 @@ enum VoiceKind {
         slide_target: f32,
         env: Option<EnvelopeState>,
     },
+    Slice {
+        start: usize,
+        end: usize,
+        pos: f64,
+        frame: usize,
+        total: usize,
+        speed: f64,
+        gain: f32,
+        reverse: bool,
+        declick_frames: f32,
+        env: Option<EnvelopeState>,
+    },
     Synth(SynthVoice),
 }
 
 impl VoiceKind {
     fn has_envelope(&self) -> bool {
         match self {
-            Self::Drum { env, .. } | Self::Tone { env, .. } | Self::Sample { env, .. } => {
-                env.is_some()
-            }
+            Self::Drum { env, .. }
+            | Self::Tone { env, .. }
+            | Self::Sample { env, .. }
+            | Self::Slice { env, .. } => env.is_some(),
             Self::Synth(_) => true,
         }
     }
 
     fn is_released(&self) -> bool {
         match self {
-            Self::Drum { env, .. } | Self::Tone { env, .. } | Self::Sample { env, .. } => {
-                env.as_ref().is_some_and(EnvelopeState::is_released)
-            }
+            Self::Drum { env, .. }
+            | Self::Tone { env, .. }
+            | Self::Sample { env, .. }
+            | Self::Slice { env, .. } => env.as_ref().is_some_and(EnvelopeState::is_released),
             Self::Synth(sv) => sv.is_released(),
         }
     }
 
     fn release(&mut self) {
         match self {
-            Self::Drum { env, .. } | Self::Tone { env, .. } | Self::Sample { env, .. } => {
+            Self::Drum { env, .. }
+            | Self::Tone { env, .. }
+            | Self::Sample { env, .. }
+            | Self::Slice { env, .. } => {
                 if let Some(e) = env {
                     e.release();
                 }
@@ -443,7 +512,7 @@ impl VoiceKind {
     fn start_slide(&mut self, target_pitch: f32, frames: usize) {
         let n = frames.max(1);
         match self {
-            Self::Drum { .. } => {}
+            Self::Drum { .. } | Self::Slice { .. } => {}
             Self::Tone {
                 pitch,
                 slide_step,
@@ -558,6 +627,49 @@ impl VoiceKind {
                     Some(s)
                 }
             }
+            Self::Slice {
+                start,
+                end,
+                pos,
+                frame,
+                total,
+                speed,
+                gain,
+                reverse,
+                declick_frames,
+                env,
+            } => {
+                let source = sample?;
+                if *end <= *start || *pos >= (*end - *start) as f64 {
+                    return None;
+                }
+                let env_gain = if let Some(e) = env {
+                    e.next_sample()?
+                } else {
+                    if *frame >= *total {
+                        return None;
+                    }
+                    1.
+                };
+                let abs_pos = if *reverse {
+                    (*end as f64 - 1. - *pos).max(*start as f64)
+                } else {
+                    (*start as f64 + *pos).min(*end as f64 - 1.)
+                };
+                let raw = source.sample_at_abs_pos(abs_pos);
+                let declick = if *declick_frames <= 0. {
+                    1.
+                } else {
+                    let fade_in = (*frame as f32 / *declick_frames).min(1.);
+                    let fade_out =
+                        (total.saturating_sub(*frame + 1) as f32 / *declick_frames).min(1.);
+                    fade_in * fade_out
+                };
+                let g = *gain * env_gain * declick;
+                *pos += *speed;
+                *frame += 1;
+                Some([raw[0] * g, raw[1] * g])
+            }
             Self::Synth(sv) => sv.next_frame(),
         }
     }
@@ -659,6 +771,38 @@ fn build_voice_kind(
 ) -> Option<VoiceKind> {
     let is_drum = ch.generator.drum_voice().is_some();
     if let Some(source) = &ch.sample {
+        if ch.slicer.enabled && !ch.slicer.slices.is_empty() {
+            let rel = i32::from(pitch) - i32::from(ch.slicer.root_note);
+            if rel < 0 || rel as usize >= ch.slicer.slices.len() {
+                return None;
+            }
+            let slice_idx = rel as usize;
+            let (s_start, s_end) = ch.slicer.slice_bounds(source, slice_idx)?;
+            let slice = &ch.slicer.slices[slice_idx];
+            let speed = source.speed_for(f32::from(ch.tune) + f32::from(slice.pitch));
+            let slice_frames = ((s_end - s_start) as f64 / speed).ceil() as usize;
+            let total = if ch.envelope.enabled {
+                slice_frames.max(1)
+            } else {
+                limit.min(slice_frames).max(1)
+            };
+            let env = ch
+                .envelope
+                .enabled
+                .then(|| EnvelopeState::new(&ch.envelope, limit.max(1)));
+            return Some(VoiceKind::Slice {
+                start: s_start,
+                end: s_end,
+                pos: 0.,
+                frame: 0,
+                total,
+                speed,
+                gain: fader_to_gain(slice.gain),
+                reverse: slice.reverse,
+                declick_frames: (f32::from(ch.slicer.declick_ms) * 48.).max(0.),
+                env,
+            });
+        }
         let semis = i32::from(ch.tune) + i32::from(pitch) - i32::from(ROOT_PITCH);
         let eff_limit = if is_drum
             && note_len_ticks.is_some_and(|l| l as usize <= TICKS_PER_STEP)
@@ -685,6 +829,9 @@ fn build_voice_kind(
             slide_target: f32::from(pitch),
             env,
         });
+    }
+    if ch.generator == Generator::Plugin {
+        return None;
     }
     if ch.generator == Generator::Synth {
         return Some(VoiceKind::Synth(SynthVoice::new(
@@ -750,7 +897,7 @@ impl DrySource {
                 (*frame as f32 / (*total).max(1) as f32).clamp(0., 1.)
             }
             Self::Channel { kind, .. } => match kind {
-                VoiceKind::Sample { frame, total, .. } => {
+                VoiceKind::Sample { frame, total, .. } | VoiceKind::Slice { frame, total, .. } => {
                     (*frame as f32 / (*total).max(1) as f32).clamp(0., 1.)
                 }
                 VoiceKind::Tone { frame, length, .. } => {
@@ -811,6 +958,10 @@ pub struct LiveEngine {
     metro_env: f32,
     metro_freq: f32,
     metro_delay: usize,
+    stretched_clips: Vec<Option<Arc<StretchedAudio>>>,
+    plugin_bridge: Option<Arc<PluginRtBridge>>,
+    plugin_notes: [[PluginNoteEvent; MAX_RT_NOTES]; MAX_CHANNELS],
+    plugin_note_counts: [usize; MAX_CHANNELS],
 }
 
 impl LiveEngine {
@@ -847,6 +998,8 @@ impl LiveEngine {
         });
         let master_gain = fader_to_gain(song.master);
         let smooth_k = 1. - (-1. / (SMOOTH_MS * 0.001 * RATE as f32)).exp();
+        let mut cache = HashMap::new();
+        let stretched_clips = build_stretched_clips(&song, &routing, &mut cache);
         Self {
             song,
             routing,
@@ -879,6 +1032,30 @@ impl LiveEngine {
             metro_env: 0.,
             metro_freq: 800.,
             metro_delay: 0,
+            stretched_clips,
+            plugin_bridge: None,
+            plugin_notes: [[PluginNoteEvent {
+                frame_offset: 0,
+                pitch: 0,
+                velocity: 0,
+                is_note_on: false,
+            }; MAX_RT_NOTES]; MAX_CHANNELS],
+            plugin_note_counts: [0; MAX_CHANNELS],
+        }
+    }
+
+    pub fn set_plugin_bridge(&mut self, bridge: Option<Arc<PluginRtBridge>>) {
+        self.plugin_bridge = bridge;
+    }
+
+    fn queue_plugin_note(&mut self, slot: usize, ev: PluginNoteEvent) {
+        if slot >= MAX_CHANNELS {
+            return;
+        }
+        let c = self.plugin_note_counts[slot];
+        if c < MAX_RT_NOTES {
+            self.plugin_notes[slot][c] = ev;
+            self.plugin_note_counts[slot] = c + 1;
         }
     }
 
@@ -967,6 +1144,7 @@ impl LiveEngine {
         );
 
         std::mem::swap(&mut self.song, &mut update.song);
+        std::mem::swap(&mut self.stretched_clips, &mut update.stretched_clips);
         self.routing = update.routing;
         let old_song = &update.song;
         update.applied_kinds = song_kinds(&self.song);
@@ -1004,7 +1182,7 @@ impl LiveEngine {
                 *slot = None;
                 continue;
             };
-            if matches!(v.kind, VoiceKind::Sample { .. }) {
+            if matches!(v.kind, VoiceKind::Sample { .. } | VoiceKind::Slice { .. }) {
                 let old_sample = old_song
                     .channels
                     .iter()
@@ -1026,7 +1204,7 @@ impl LiveEngine {
         }) = &mut self.dry_voice
         {
             if let Some(new_idx) = self.song.channels.iter().position(|c| c.id == *channel_id) {
-                if matches!(kind, VoiceKind::Sample { .. }) {
+                if matches!(kind, VoiceKind::Sample { .. } | VoiceKind::Slice { .. }) {
                     let old_sample = old_song
                         .channels
                         .iter()
@@ -1149,6 +1327,20 @@ impl LiveEngine {
                 let Some(ch) = self.song.channels.get(slot) else {
                     return;
                 };
+                if ch.generator == Generator::Plugin && ch.sample.is_none() {
+                    if !dry {
+                        self.queue_plugin_note(
+                            slot,
+                            PluginNoteEvent {
+                                frame_offset: 0,
+                                pitch,
+                                velocity,
+                                is_note_on: true,
+                            },
+                        );
+                    }
+                    return;
+                }
                 let ch_id = ch.id;
                 if dry {
                     let limit = if ch.sample.is_some() && !ch.envelope.enabled {
@@ -1190,9 +1382,22 @@ impl LiveEngine {
             }
             Command::LiveNoteOff { lane, pitch } => {
                 let slot = usize::from(lane);
-                let Some(ch_id) = self.song.channels.get(slot).map(|c| c.id) else {
+                let Some(ch) = self.song.channels.get(slot) else {
                     return;
                 };
+                if ch.generator == Generator::Plugin && ch.sample.is_none() {
+                    self.queue_plugin_note(
+                        slot,
+                        PluginNoteEvent {
+                            frame_offset: 0,
+                            pitch,
+                            velocity: 0,
+                            is_note_on: false,
+                        },
+                    );
+                    return;
+                }
+                let ch_id = ch.id;
                 for v in self.voices.iter_mut().flatten() {
                     if v.channel_id == ch_id && v.origin == (VoiceOrigin::Live { pitch }) {
                         v.release();
@@ -1300,12 +1505,39 @@ impl LiveEngine {
             let ch_id = self.song.channels[ch_slot].id;
             let ch_cut = self.song.channels[ch_slot].cut;
             let ch_audible = self.song.audible(ch_slot);
+            let is_plugin = self.song.channels[ch_slot].generator == Generator::Plugin
+                && self.song.channels[ch_slot].sample.is_none();
             let note_count = self.song.patterns[pat_idx]
                 .tracks
                 .get(&ch_id)
                 .map_or(0, Vec::len);
             for n_idx in 0..note_count {
                 let note = self.song.patterns[pat_idx].tracks[&ch_id][n_idx];
+                if is_plugin {
+                    if !note.slide && note.tick.saturating_add(note.length) == pat_tick {
+                        self.queue_plugin_note(
+                            ch_slot,
+                            PluginNoteEvent {
+                                frame_offset: offset as u32,
+                                pitch: note.pitch,
+                                velocity: 0,
+                                is_note_on: false,
+                            },
+                        );
+                    }
+                    if !note.slide && note.tick == pat_tick && ch_audible {
+                        self.queue_plugin_note(
+                            ch_slot,
+                            PluginNoteEvent {
+                                frame_offset: offset as u32,
+                                pitch: note.pitch,
+                                velocity: note.velocity,
+                                is_note_on: true,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if note.slide || note.tick != pat_tick {
                     continue;
                 }
@@ -1513,49 +1745,74 @@ impl LiveEngine {
 
         // Step 1: render active channels into their assigned mixer track buffers.
         for ch_slot in 0..ch_count {
-            if !has_voice_ch[ch_slot] {
+            let is_plugin = self.song.channels[ch_slot].generator == Generator::Plugin
+                && self.song.channels[ch_slot].sample.is_none();
+            if !has_voice_ch[ch_slot] && !is_plugin {
                 continue;
             }
             let ch = &self.song.channels[ch_slot];
             let trk_idx = self.routing.channel_track_idx[ch_slot];
             if trk_idx >= trk_count {
+                self.plugin_note_counts[ch_slot] = 0;
                 continue;
             }
 
-            let (cutoff_ov, res_ov) = if playing_auto && self.routing.ch_has_synth_auto[ch_slot] {
-                let c_ov = self
-                    .song
-                    .eval_auto_target(
-                        AutomationTarget::SynthCutoff { channel_id: ch.id },
-                        blk_tick,
+            if is_plugin {
+                self.lane_buf[..n].fill([0.; 2]);
+                let nc = self.plugin_note_counts[ch_slot];
+                let notes = &self.plugin_notes[ch_slot][..nc];
+                let got_audio = self.plugin_bridge.as_ref().is_some_and(|bridge| {
+                    bridge.exchange_block(
+                        channel_binding_id(ch.id),
+                        n,
+                        self.song.bpm,
+                        self.playing,
+                        notes,
+                        &mut self.lane_buf[..n],
+                        true,
                     )
-                    .map(auto_cutoff_hz);
-                let r_ov = self
-                    .song
-                    .eval_auto_target(
-                        AutomationTarget::SynthResonance { channel_id: ch.id },
-                        blk_tick,
-                    )
-                    .map(auto_res_value);
-                (c_ov, r_ov)
+                });
+                self.plugin_note_counts[ch_slot] = 0;
+                if !got_audio {
+                    continue;
+                }
             } else {
-                (None, None)
-            };
-
-            self.lane_buf[..n].fill([0.; 2]);
-            let source = self.song.channels[ch_slot].sample.as_ref();
-            for voice_slot in &mut self.voices {
-                let Some(voice) = voice_slot.as_mut() else {
-                    continue;
+                let (cutoff_ov, res_ov) = if playing_auto && self.routing.ch_has_synth_auto[ch_slot]
+                {
+                    let c_ov = self
+                        .song
+                        .eval_auto_target(
+                            AutomationTarget::SynthCutoff { channel_id: ch.id },
+                            blk_tick,
+                        )
+                        .map(auto_cutoff_hz);
+                    let r_ov = self
+                        .song
+                        .eval_auto_target(
+                            AutomationTarget::SynthResonance { channel_id: ch.id },
+                            blk_tick,
+                        )
+                        .map(auto_res_value);
+                    (c_ov, r_ov)
+                } else {
+                    (None, None)
                 };
-                if voice.channel_slot != ch_slot {
-                    continue;
-                }
-                if let VoiceKind::Synth(sv) = &mut voice.kind {
-                    sv.set_filter_override(cutoff_ov, res_ov);
-                }
-                if step_voice(voice, source, &mut self.lane_buf[..n]) {
-                    *voice_slot = None;
+
+                self.lane_buf[..n].fill([0.; 2]);
+                let source = self.song.channels[ch_slot].sample.as_ref();
+                for voice_slot in &mut self.voices {
+                    let Some(voice) = voice_slot.as_mut() else {
+                        continue;
+                    };
+                    if voice.channel_slot != ch_slot {
+                        continue;
+                    }
+                    if let VoiceKind::Synth(sv) = &mut voice.kind {
+                        sv.set_filter_override(cutoff_ov, res_ov);
+                    }
+                    if step_voice(voice, source, &mut self.lane_buf[..n]) {
+                        *voice_slot = None;
+                    }
                 }
             }
 
@@ -1647,16 +1904,27 @@ impl LiveEngine {
                     continue;
                 }
                 let total_frames = clip_end - clip_start;
+                let stretched = if ac.stretch_mode == StretchMode::Stretch {
+                    self.stretched_clips.get(r_i).and_then(Option::as_deref)
+                } else {
+                    None
+                };
                 let dst_trk = &mut self.track_bufs[trk_idx][..n];
                 for (j, dst) in dst_trk.iter_mut().enumerate().take(n) {
                     let abs_frame = loop_start + ((start_abs - loop_start) + j) % loop_len;
                     if abs_frame >= clip_start && abs_frame < clip_end {
-                        let s = crate::audio_clip_frame(
-                            asset,
-                            ac,
-                            abs_frame - clip_start,
-                            total_frames,
-                        );
+                        let rel = abs_frame - clip_start;
+                        let s = if let Some(st) = stretched {
+                            crate::stretch::audio_clip_frame_stretched(
+                                st,
+                                ac,
+                                asset.rate,
+                                rel,
+                                total_frames,
+                            )
+                        } else {
+                            crate::audio_clip_frame(asset, ac, rel, total_frames)
+                        };
                         dst[0] += s[0];
                         dst[1] += s[1];
                     }
@@ -1699,12 +1967,29 @@ impl LiveEngine {
 
             let sc_slice =
                 self.routing.track_needs_sc[trk_idx].then_some(&self.sc_bufs[trk_idx][..n]);
-            self.track_chains[trk_idx].process_block_ex(
+            let trk_id = trk.id;
+            let bpm = self.song.bpm;
+            let playing = self.playing;
+            let bridge = self.plugin_bridge.as_deref();
+            self.track_chains[trk_idx].process_block_with_plugins(
                 &trk.inserts,
-                self.song.bpm,
+                bpm,
                 &mut self.track_bufs[trk_idx][..n],
                 sc_slice,
                 &overrides[..ov_len],
+                |slot_idx, _spec, blk| {
+                    if let Some(b) = bridge {
+                        b.exchange_block(
+                            track_insert_binding_id(trk_id, slot_idx),
+                            blk.len(),
+                            bpm,
+                            playing,
+                            &[],
+                            blk,
+                            false,
+                        );
+                    }
+                },
             );
 
             let audible = self.song.track_audible(trk_idx);
@@ -1826,10 +2111,28 @@ impl LiveEngine {
             }
         }
 
-        self.master_chain.process_block(
+        let bpm = self.song.bpm;
+        let playing = self.playing;
+        let bridge = self.plugin_bridge.as_deref();
+        self.master_chain.process_block_with_plugins(
             &self.song.master_inserts,
-            self.song.bpm,
+            bpm,
             &mut self.mix_buf[..n],
+            None,
+            &[],
+            |slot_idx, _spec, blk| {
+                if let Some(b) = bridge {
+                    b.exchange_block(
+                        master_insert_binding_id(slot_idx),
+                        blk.len(),
+                        bpm,
+                        playing,
+                        &[],
+                        blk,
+                        false,
+                    );
+                }
+            },
         );
 
         let master_ov = if playing_auto && self.routing.has_master_auto {

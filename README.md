@@ -59,12 +59,13 @@ has been exercised so far.
    matching zoom and scroll. Drag near a bar boundary to set a percentage of
    the channel level. The line interpolates between points.
 5. Undo with Ctrl/Cmd+Z and redo with Shift added. **Save** writes either a
-   version 8 JSON file (long `audio_assets`/`audio_clips`, `midi_mappings`,
+   version 9 JSON file (out-of-process plugin specs, beat slicer markers, WSOLA
+   stretch/pitch settings, long `audio_assets`/`audio_clips`, `midi_mappings`,
    routable `mixer_tracks`, sends/sidechain, dB faders, 7-band parametric EQ,
    universal `auto_clips`, `192` ticks/bar, MIDI `0..=127`, per-note pan/slide,
    choke groups, DAHDSR envelopes and 3-Osc Synth patches) or a self-contained
    **`.oxyloops.zip` project bundle** (WAV entries + base64-free `project.json`).
-   **Open…** reads v1 browser files, v2–v7 desktop JSON, and `.oxyloops.zip`
+   **Open…** reads v1 browser files, v2–v8 desktop JSON, and `.oxyloops.zip`
    bundles. The browser only reads version 1. Use a fresh filename for each save
    or export. Background **autosave** writes a private crash-recovery bundle
    every 30 s after edits (cleared on save or clean exit). **Export** renders
@@ -138,7 +139,7 @@ open **Instrument**.
 - Starter presets: **Init Saw**, **Sub Bass**, **Warm Pad** and **Pluck Lead**.
   Click **Audition C4** to hear the patch live.
 
-**Before sharing a project**, remember that version 7 embeds the entire
+**Before sharing a project**, remember that version 9 embeds the entire
 recording, including audio outside the trimmed region. You can move the
 original WAV after saving. Projects are limited to 48 MiB.
 
@@ -169,19 +170,20 @@ bottom. Use **Up** / **Down** to reorder, uncheck to bypass one slot, **Bypass**
 | Filter | Linear trapezoidal 2-pole SVF (`Off`, `Low-pass`, `Band-pass`, `High-pass`) with cutoff, resonance, pre-drive and wet mix. |
 | Reverb | Set decay time, high-frequency damping and wet percentage. |
 | Delay | Set the time in sixteenth notes at project tempo or turn off sync for milliseconds. Adjust feedback and wet percentage. |
+| Plugin FX | Host out-of-process `OXYP v1` effect plugins (built-in chorus/bitcrusher or external bridge helper) with per-param automation. |
 
 Track inserts precede fader, pan, meters and sends. Master inserts process the
 combined signal before the limiter and master fader. In **Arrangement**, click
 **`+ Auto`** to create tension-curved automation clips modulating any channel
-volume/pan, synth cutoff/resonance, mixer track volume/pan/send, active insert
-parameter, or master volume. Double-click an automation clip to add breakpoints,
-drag nodes to shape curves, right-click nodes to remove, drag the header to move,
-and drag the right edge to scale proportionally.
+volume/pan, synth cutoff/resonance, plugin parameter, mixer track
+volume/pan/send, active insert parameter, or master volume. Double-click an
+automation clip to add breakpoints, drag nodes to shape curves, right-click
+nodes to remove, drag the header to move, and drag the right edge to scale
+proportionally.
 
 This prototype processes live playback and edits in 256-frame blocks at
 48 kHz directly inside a wait-free audio callback, preserving active effect
-tails across live parameter tweaks. Live recording, external plugins and MIDI
-devices are future work.
+tails across live parameter tweaks.
 
 ## Audio settings and typing keyboard
 
@@ -219,7 +221,7 @@ you can play live while stopped or during playback:
   **Notes** mode to record live notes from MIDI or the typing keyboard. Use the
   Piano Roll **MIDI** menu (or top-bar **Export**) to import/export
   Standard MIDI Files (Format 0/1 `.mid`). MIDI port choices remain
-  session-only; CC mappings save inside version 8 projects.
+  session-only; CC mappings save inside version 9 projects.
 - **Bundles, stems & CI**: Save portable `.oxyloops.zip` archives (strictly
   sandboxed with CRC-32 checks and bounded inflation) and export post-fader
   mixer stems plus `00-master.wav`. GitHub Actions (`.github/workflows/ci.yml`)
@@ -227,6 +229,28 @@ you can play live while stopped or during playback:
   Playwright checks, and headless desktop screenshots + `render_timing` smoke
   runs. Local verification here ran on **Linux x86-64** only; physical speaker,
   microphone, and USB MIDI testing remain tracked in RFC 0009.
+
+## Out-of-process plugins, beat slicer and WSOLA stretching (v9)
+
+- **Beat Slicer (`--slicer`)**: On any sampled channel in **Instrument**,
+  switch from **Sampler** to **Slicer** for RMS + HFC transient onset detection,
+  draggable amber slice markers (`S1..SN`), zero-crossing snap, per-slice pitch/
+  gain/reverse, slice audition, and **Dump to pattern** onto chromatic MIDI
+  notes.
+- **WSOLA time-stretching & pitch shifting (`--stretch`)**: Select any Playlist
+  `AudioClip` to toggle **WSOLA**, adjust **Ratio** (`0.25x–4.0x`) and **Pitch**
+  (`-24..+24 st`) independently, or click **Fit 1b / 2b / 4b** to match project
+  tempo. Pre-stretching runs off the audio thread in a bounded 32-entry cache.
+- **Out-of-process plugin bridge (`--plugins`)**: Add **Plugin** instrument
+  channels or **+ Plugin FX** mixer inserts hosted in the standalone
+  `oxyloops-plugin-worker` subprocess over `OXYP v1` stdio IPC, keeping
+  `unsafe_code = "forbid"` across the entire Rust workspace and preserving dry
+  input if a worker faults or crashes. Includes clean-room built-in FM synth,
+  chorus, and bitcrusher processors plus an optional standalone C99 CLAP 1.2
+  adapter template under `extras/clap-bridge/`. Open **Settings -> Plugins**
+  for session-only scan folders and external helper paths. Testing in this
+  environment covers Linux x86-64 and the built-in worker only; compiling and
+  running real third-party CLAP bundles remains tracked in RFC 0010.
 
 ## Browser prototype
 
@@ -267,4 +291,5 @@ See the [roadmap](docs/ROADMAP.md), [native arranger](docs/rfcs/0002-native-arra
 [dynamic rack and playlist](docs/rfcs/0006-dynamic-rack-playlist.md),
 [instruments and v6 projects](docs/rfcs/0007-piano-roll-sampler-synth.md),
 [routable mixer, EQ and automation](docs/rfcs/0008-routable-mixer-eq-automation.md),
-[MIDI, recording, bundles and CI](docs/rfcs/0009-midi-recording-bundles-ci.md) and [contribution guide](CONTRIBUTING.md).
+[MIDI, recording, bundles and CI](docs/rfcs/0009-midi-recording-bundles-ci.md),
+[plugin bridge, slicer and WSOLA stretch](docs/rfcs/0010-plugin-bridge-slicer-stretch.md) and [contribution guide](CONTRIBUTING.md).

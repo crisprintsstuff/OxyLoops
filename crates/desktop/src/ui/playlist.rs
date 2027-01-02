@@ -2,7 +2,7 @@ use super::*;
 use oxyloops_song::{
     AudioClip, AutoPoint, AutomationClip, AutomationTarget, Clip, MAX_AUDIO_ASSETS,
     MAX_AUDIO_CLIPS, MAX_AUTO_CLIPS, MAX_AUTO_POINTS, MAX_CLIPS, MAX_FADER, MAX_PLAYLIST_TRACKS,
-    MAX_SONG_BARS, Pattern, Song, TICKS_PER_BAR, TICKS_PER_STEP, effects,
+    MAX_SONG_BARS, Pattern, Song, StretchMode, TICKS_PER_BAR, TICKS_PER_STEP, effects, stretch,
 };
 
 const HEAD_W: f32 = 166.;
@@ -68,6 +68,8 @@ pub(crate) struct AudioDrag {
 
 enum AudioAction {
     ToggleMute(u32),
+    ToggleStretch(u32),
+    FitBars(u32, usize),
     SetMixerTrack(u32, u32),
     ResetGainFades(u32),
     Delete(u32),
@@ -235,6 +237,23 @@ impl Studio {
                             ui.close_menu();
                         }
                     }
+                    if ch.generator == Generator::Plugin
+                        && ch.sample.is_none()
+                        && let Some(spec) = &ch.plugin
+                    {
+                        for p in &spec.params {
+                            if ui.button(&p.name).clicked() {
+                                create_auto = Some((
+                                    AutomationTarget::ChannelPluginParam {
+                                        channel_id: ch.id,
+                                        param_id: p.id,
+                                    },
+                                    p.normalized(),
+                                ));
+                                ui.close_menu();
+                            }
+                        }
+                    }
                     ui.separator();
                     ui.menu_button("Mixer Tracks", |ui| {
                         for (ti, trk) in self.song.mixer_tracks.iter().enumerate() {
@@ -272,12 +291,38 @@ impl Studio {
                                     }
                                 }
                                 for (si, slot) in trk.inserts.slots.iter().enumerate() {
-                                    let params = effects::automatable_params(slot.effect);
+                                    if let oxyloops_song::effects::Effect::Plugin(spec) =
+                                        &slot.effect
+                                    {
+                                        if spec.params.is_empty() {
+                                            continue;
+                                        }
+                                        ui.menu_button(
+                                            format!("S{} {}", si + 1, slot.effect.short_label()),
+                                            |ui| {
+                                                for p in &spec.params {
+                                                    if ui.button(&p.name).clicked() {
+                                                        create_auto = Some((
+                                                            AutomationTarget::InsertPluginParam {
+                                                                track_id: trk.id,
+                                                                slot: si as u8,
+                                                                param_id: p.id,
+                                                            },
+                                                            p.normalized(),
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    let params = effects::automatable_params(&slot.effect);
                                     if params.is_empty() {
                                         continue;
                                     }
                                     ui.menu_button(
-                                        format!("S{} {}", si + 1, slot.effect.short_title()),
+                                        format!("S{} {}", si + 1, slot.effect.short_label()),
                                         |ui| {
                                             for &(param, label) in params {
                                                 if ui.button(label).clicked() {
@@ -325,10 +370,103 @@ impl Studio {
             ui.toggle_value(&mut self.automate, "Vol auto")
                 .on_hover_text("Toggle legacy bar volume curve");
 
-            ui.separator();
-            if let Some(ac_id) = self.selected_audio_clip
-                && let Some(ac_idx) = self.song.audio_clips.iter().position(|c| c.id == ac_id)
-            {
+            if self.selected_audio_clip.is_none() {
+                ui.separator();
+                if let Some(auto_id) = self.selected_auto_clip
+                    && let Some(auto_idx) =
+                        self.song.auto_clips.iter().position(|c| c.id == auto_id)
+                {
+                    let a_muted = self.song.auto_clips[auto_idx].muted;
+                    let mute_btn = if a_muted {
+                        accent("Muted", COLORS[4])
+                    } else {
+                        Button::new("Mute")
+                    };
+                    if ui
+                        .add(mute_btn)
+                        .on_hover_text("Mute or unmute automation clip")
+                        .clicked()
+                    {
+                        auto_action = Some(AutoAction::ToggleMute(auto_id));
+                    }
+                    if let Some(first_pt) = self.song.auto_clips[auto_idx].points.first() {
+                        let mut tension = first_pt.tension;
+                        ui.label("Tens");
+                        if ui
+                            .add(Slider::new(&mut tension, -1.0..=1.0).max_decimals(2))
+                            .on_hover_text("Segment curve tension (0 = linear)")
+                            .changed()
+                        {
+                            for pt in &mut self.song.auto_clips[auto_idx].points {
+                                pt.tension = tension;
+                            }
+                        }
+                    }
+                    if ui
+                        .button("Del")
+                        .on_hover_text("Delete selected automation clip (Delete)")
+                        .clicked()
+                    {
+                        auto_action = Some(AutoAction::Delete(auto_id));
+                    }
+                } else {
+                    let sel = self
+                        .selected_clip
+                        .and_then(|id| self.song.clips.iter().find(|c| c.id == id))
+                        .cloned();
+                    let can_unique = sel.is_some() && self.song.patterns.len() < MAX_PATTERNS;
+                    let can_split = sel.as_ref().is_some_and(|c| {
+                        self.song.patterns.len() < MAX_PATTERNS
+                            && active_channels_in_pattern(&self.song, c.pattern_id) >= 2
+                    });
+                    let sel_muted = sel.as_ref().is_some_and(|c| c.muted);
+                    if ui
+                        .add_enabled(can_unique, Button::new("Unique"))
+                        .on_hover_text("Make selected clip reference a unique pattern copy")
+                        .clicked()
+                        && let Some(c) = &sel
+                    {
+                        clip_action = Some(ClipAction::MakeUnique(c.id));
+                    }
+                    if ui
+                        .add_enabled(can_split, Button::new("Split"))
+                        .on_hover_text("Split selected clip into one pattern per active channel")
+                        .clicked()
+                        && let Some(c) = &sel
+                    {
+                        clip_action = Some(ClipAction::Split(c.id));
+                    }
+                    let mute_btn = if sel_muted {
+                        accent("Muted", COLORS[4])
+                    } else {
+                        Button::new("Mute")
+                    };
+                    if ui
+                        .add_enabled(sel.is_some(), mute_btn)
+                        .on_hover_text("Mute or unmute selected clip")
+                        .clicked()
+                        && let Some(c) = &sel
+                    {
+                        clip_action = Some(ClipAction::ToggleMute(c.id));
+                    }
+                    if ui
+                        .add_enabled(sel.is_some(), Button::new("Del"))
+                        .on_hover_text("Delete selected clip (Delete)")
+                        .clicked()
+                        && let Some(c) = &sel
+                    {
+                        clip_action = Some(ClipAction::Delete(c.id));
+                    }
+                }
+            }
+        });
+
+        if let Some(ac_id) = self.selected_audio_clip
+            && let Some(ac_idx) = self.song.audio_clips.iter().position(|c| c.id == ac_id)
+        {
+            ui.add_space(2.);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(DIM, "Audio clip");
                 let cur_trk = self.song.audio_clips[ac_idx].mixer_track;
                 let cur_idx = self.song.mixer_track_index(cur_trk).unwrap_or(0);
                 ComboBox::from_id_salt("audio_clip_trk")
@@ -353,6 +491,43 @@ impl Studio {
                         .range(0..=MAX_FADER)
                         .suffix("%"),
                 );
+                let is_stretched =
+                    self.song.audio_clips[ac_idx].stretch_mode == StretchMode::Stretch;
+                let wsola_btn = if is_stretched {
+                    accent("WSOLA", COLORS[4])
+                } else {
+                    Button::new("WSOLA")
+                };
+                if ui
+                    .add(wsola_btn)
+                    .on_hover_text("Pitch-independent WSOLA time stretching")
+                    .clicked()
+                {
+                    audio_action = Some(AudioAction::ToggleStretch(ac_id));
+                }
+                ui.label("Ratio");
+                ui.add(
+                    DragValue::new(&mut self.song.audio_clips[ac_idx].stretch_ratio)
+                        .range(stretch::MIN_STRETCH_RATIO..=stretch::MAX_STRETCH_RATIO)
+                        .speed(0.01)
+                        .max_decimals(2)
+                        .suffix("x"),
+                );
+                ui.label("Pitch");
+                ui.add(
+                    DragValue::new(&mut self.song.audio_clips[ac_idx].pitch_semitones)
+                        .range(-stretch::MAX_PITCH_SEMITONES..=stretch::MAX_PITCH_SEMITONES)
+                        .suffix(" st"),
+                );
+                for bars in [1usize, 2, 4] {
+                    if ui
+                        .small_button(format!("Fit {bars}b"))
+                        .on_hover_text(format!("Stretch clip to fit {bars} bar(s) at project BPM"))
+                        .clicked()
+                    {
+                        audio_action = Some(AudioAction::FitBars(ac_id, bars));
+                    }
+                }
                 let muted = self.song.audio_clips[ac_idx].muted;
                 let mute_btn = if muted {
                     accent("Muted", COLORS[4])
@@ -365,92 +540,8 @@ impl Studio {
                 if ui.button("Del").clicked() {
                     audio_action = Some(AudioAction::Delete(ac_id));
                 }
-            } else if let Some(auto_id) = self.selected_auto_clip
-                && let Some(auto_idx) = self.song.auto_clips.iter().position(|c| c.id == auto_id)
-            {
-                let a_muted = self.song.auto_clips[auto_idx].muted;
-                let mute_btn = if a_muted {
-                    accent("Muted", COLORS[4])
-                } else {
-                    Button::new("Mute")
-                };
-                if ui
-                    .add(mute_btn)
-                    .on_hover_text("Mute or unmute automation clip")
-                    .clicked()
-                {
-                    auto_action = Some(AutoAction::ToggleMute(auto_id));
-                }
-                if let Some(first_pt) = self.song.auto_clips[auto_idx].points.first() {
-                    let mut tension = first_pt.tension;
-                    ui.label("Tens");
-                    if ui
-                        .add(Slider::new(&mut tension, -1.0..=1.0).max_decimals(2))
-                        .on_hover_text("Segment curve tension (0 = linear)")
-                        .changed()
-                    {
-                        for pt in &mut self.song.auto_clips[auto_idx].points {
-                            pt.tension = tension;
-                        }
-                    }
-                }
-                if ui
-                    .button("Del")
-                    .on_hover_text("Delete selected automation clip (Delete)")
-                    .clicked()
-                {
-                    auto_action = Some(AutoAction::Delete(auto_id));
-                }
-            } else {
-                let sel = self
-                    .selected_clip
-                    .and_then(|id| self.song.clips.iter().find(|c| c.id == id))
-                    .cloned();
-                let can_unique = sel.is_some() && self.song.patterns.len() < MAX_PATTERNS;
-                let can_split = sel.as_ref().is_some_and(|c| {
-                    self.song.patterns.len() < MAX_PATTERNS
-                        && active_channels_in_pattern(&self.song, c.pattern_id) >= 2
-                });
-                let sel_muted = sel.as_ref().is_some_and(|c| c.muted);
-                if ui
-                    .add_enabled(can_unique, Button::new("Unique"))
-                    .on_hover_text("Make selected clip reference a unique pattern copy")
-                    .clicked()
-                    && let Some(c) = &sel
-                {
-                    clip_action = Some(ClipAction::MakeUnique(c.id));
-                }
-                if ui
-                    .add_enabled(can_split, Button::new("Split"))
-                    .on_hover_text("Split selected clip into one pattern per active channel")
-                    .clicked()
-                    && let Some(c) = &sel
-                {
-                    clip_action = Some(ClipAction::Split(c.id));
-                }
-                let mute_btn = if sel_muted {
-                    accent("Muted", COLORS[4])
-                } else {
-                    Button::new("Mute")
-                };
-                if ui
-                    .add_enabled(sel.is_some(), mute_btn)
-                    .on_hover_text("Mute or unmute selected clip")
-                    .clicked()
-                    && let Some(c) = &sel
-                {
-                    clip_action = Some(ClipAction::ToggleMute(c.id));
-                }
-                if ui
-                    .add_enabled(sel.is_some(), Button::new("Del"))
-                    .on_hover_text("Delete selected clip (Delete)")
-                    .clicked()
-                    && let Some(c) = &sel
-                {
-                    clip_action = Some(ClipAction::Delete(c.id));
-                }
-            }
-        });
+            });
+        }
 
         ui.add_space(4.);
 
@@ -1766,25 +1857,59 @@ impl Studio {
                                 let ap = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
                                 ap.rect_filled(rect, 3., tint.gamma_multiply(0.2));
                                 ap.rect_filled(header_rect, 3., tint.gamma_multiply(0.55));
+                                let is_wsola = ac.stretch_mode == StretchMode::Stretch
+                                    || ac.pitch_semitones != 0;
                                 let asset_name = self
                                     .song
                                     .audio_asset(ac.asset_id)
                                     .map_or("Audio", |a| a.name.as_str());
-                                ap.text(
+                                let badge_w = if is_wsola && header_rect.width() >= 72. {
+                                    40.
+                                } else {
+                                    0.
+                                };
+                                let title_clip = Rect::from_min_max(
+                                    header_rect.min,
+                                    pos2((header_rect.right() - badge_w).max(header_rect.left()), header_rect.bottom()),
+                                );
+                                let tp = ui.painter().with_clip_rect(ui.clip_rect().intersect(title_clip));
+                                tp.text(
                                     pos2(header_rect.left() + 4., header_rect.center().y),
                                     Align2::LEFT_CENTER,
                                     format!("{asset_name} [T{}]", trk_idx + 1),
                                     FontId::proportional(9.5),
                                     BG,
                                 );
+                                if badge_w > 0. {
+                                    let badge_r = Rect::from_min_max(
+                                        pos2(header_rect.right() - badge_w + 2., header_rect.top() + 1.),
+                                        pos2(header_rect.right() - 2., header_rect.bottom() - 1.),
+                                    );
+                                    ap.rect_filled(badge_r, 2., BG.gamma_multiply(0.82));
+                                    ap.text(
+                                        badge_r.center(),
+                                        Align2::CENTER_CENTER,
+                                        "WSOLA",
+                                        FontId::proportional(8.),
+                                        COLORS[4],
+                                    );
+                                }
 
-                                // Waveform peaks sliced by offset_frames.
+                                // Waveform peaks sliced by offset_frames (scaled by stretch ratio).
                                 if let Some(asset) = self.song.audio_asset(ac.asset_id) {
                                     let peaks = asset.overview();
                                     let total_frames = asset.frames().max(1) as f32;
                                     let clip_secs = ac.length_ticks as f32 * 240.
                                         / (f32::from(self.song.bpm.max(40)) * TICKS_PER_BAR as f32);
-                                    let visible_frames = clip_secs * asset.rate as f32;
+                                    let ratio = if ac.stretch_mode == StretchMode::Stretch {
+                                        ac.stretch_ratio.clamp(
+                                            stretch::MIN_STRETCH_RATIO,
+                                            stretch::MAX_STRETCH_RATIO,
+                                        )
+                                    } else {
+                                        1.0
+                                    };
+                                    let visible_frames = clip_secs * asset.rate as f32 * ratio;
                                     let start_frac = (ac.offset_frames as f32 / total_frames).clamp(0., 1.);
                                     let end_frac =
                                         ((ac.offset_frames as f32 + visible_frames) / total_frames)
@@ -1818,6 +1943,26 @@ impl Studio {
                                         audio_action = Some(AudioAction::ToggleMute(ac.id));
                                         ui.close_menu();
                                     }
+                                    if ui
+                                        .button(if ac.stretch_mode == StretchMode::Stretch {
+                                            "Disable WSOLA stretch"
+                                        } else {
+                                            "Enable WSOLA stretch"
+                                        })
+                                        .clicked()
+                                    {
+                                        audio_action = Some(AudioAction::ToggleStretch(ac.id));
+                                        ui.close_menu();
+                                    }
+                                    ui.menu_button("Fit to bars", |ui| {
+                                        for bars in [1usize, 2, 4, 8] {
+                                            if ui.button(format!("{bars} bar(s)")).clicked() {
+                                                audio_action =
+                                                    Some(AudioAction::FitBars(ac.id, bars));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                     ui.menu_button("Mixer track", |ui| {
                                         for (tid, label) in &trk_options {
                                             if ui.selectable_label(ac.mixer_track == *tid, label).clicked() {
@@ -2048,6 +2193,19 @@ impl Studio {
                 AudioAction::ToggleMute(id) => {
                     if let Some(ac) = self.song.audio_clips.iter_mut().find(|c| c.id == id) {
                         ac.muted = !ac.muted;
+                    }
+                }
+                AudioAction::ToggleStretch(id) => {
+                    if let Some(ac) = self.song.audio_clips.iter_mut().find(|c| c.id == id) {
+                        ac.stretch_mode = match ac.stretch_mode {
+                            StretchMode::Off => StretchMode::Stretch,
+                            StretchMode::Stretch => StretchMode::Off,
+                        };
+                    }
+                }
+                AudioAction::FitBars(id, bars) => {
+                    if self.song.fit_audio_clip_to_bars(id, bars) {
+                        self.status = format!("Stretched audio clip to fit {bars} bar(s)");
                     }
                 }
                 AudioAction::SetMixerTrack(id, trk_id) => {

@@ -25,6 +25,7 @@ pub enum EffectKind {
     Filter,
     Reverb,
     Delay,
+    Plugin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +249,7 @@ pub struct Insert {
     pub effect: Effect,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
     Eq {
         low: i8,
@@ -292,52 +293,55 @@ pub enum Effect {
         sync: bool,
         steps: u8,
     },
+    Plugin(crate::plugin::PluginSpec),
 }
 
 impl Effect {
-    pub const DEFAULTS: [Self; 7] = [
-        Self::Eq {
-            low: 0,
-            mid: 0,
-            high: 0,
-        },
-        Self::ParametricEq {
-            bands: EqBand::DEFAULT_SEVEN,
-        },
-        Self::Compressor {
-            threshold: -18,
-            ratio: 4,
-            attack: 10,
-            release: 150,
-            makeup: 0,
-            sidechain: false,
-        },
-        Self::Saturator {
-            drive: 30,
-            tone: 0,
-            output: 0,
-            mix: 100,
-        },
-        Self::Filter {
-            mode: FilterMode::LowPass,
-            cutoff: 2400,
-            resonance: 20,
-            drive: 10,
-            mix: 100,
-        },
-        Self::Reverb {
-            decay: 1500,
-            damping: 45,
-            mix: 24,
-        },
-        Self::Delay {
-            time: 320,
-            feedback: 35,
-            mix: 30,
-            sync: true,
-            steps: 3,
-        },
-    ];
+    pub fn defaults() -> [Self; 7] {
+        [
+            Self::Eq {
+                low: 0,
+                mid: 0,
+                high: 0,
+            },
+            Self::ParametricEq {
+                bands: EqBand::DEFAULT_SEVEN,
+            },
+            Self::Compressor {
+                threshold: -18,
+                ratio: 4,
+                attack: 10,
+                release: 150,
+                makeup: 0,
+                sidechain: false,
+            },
+            Self::Saturator {
+                drive: 30,
+                tone: 0,
+                output: 0,
+                mix: 100,
+            },
+            Self::Filter {
+                mode: FilterMode::LowPass,
+                cutoff: 2400,
+                resonance: 20,
+                drive: 10,
+                mix: 100,
+            },
+            Self::Reverb {
+                decay: 1500,
+                damping: 45,
+                mix: 24,
+            },
+            Self::Delay {
+                time: 320,
+                feedback: 35,
+                mix: 30,
+                sync: true,
+                steps: 3,
+            },
+        ]
+    }
 
     pub fn kind(&self) -> EffectKind {
         match self {
@@ -348,6 +352,7 @@ impl Effect {
             Self::Filter { .. } => EffectKind::Filter,
             Self::Reverb { .. } => EffectKind::Reverb,
             Self::Delay { .. } => EffectKind::Delay,
+            Self::Plugin(_) => EffectKind::Plugin,
         }
     }
 
@@ -360,6 +365,14 @@ impl Effect {
             Self::Filter { .. } => "Filter",
             Self::Reverb { .. } => "Reverb",
             Self::Delay { .. } => "Delay",
+            Self::Plugin(_) => "Plugin FX",
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        match self {
+            Self::Plugin(spec) => spec.name.clone(),
+            _ => self.title().to_string(),
         }
     }
 
@@ -372,11 +385,19 @@ impl Effect {
             Self::Filter { .. } => "Filter",
             Self::Reverb { .. } => "Reverb",
             Self::Delay { .. } => "Delay",
+            Self::Plugin(_) => "PLG",
         }
     }
 
-    fn valid(self) -> bool {
+    pub fn short_label(&self) -> String {
         match self {
+            Self::Plugin(spec) => spec.name.chars().take(10).collect(),
+            _ => self.short_title().to_string(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match *self {
             Self::Eq { low, mid, high } => [low, mid, high].iter().all(|v| (-18..=18).contains(v)),
             Self::ParametricEq { bands } => bands.iter().all(|b| b.valid()),
             Self::Compressor {
@@ -428,11 +449,12 @@ impl Effect {
                     && mix <= 100
                     && (1..=8).contains(&steps)
             }
+            Self::Plugin(ref spec) => spec.validate().is_ok(),
         }
     }
 }
 
-pub fn automatable_params(effect: Effect) -> &'static [(u8, &'static str)] {
+pub fn automatable_params(effect: &Effect) -> &'static [(u8, &'static str)] {
     match effect {
         Effect::Eq { .. } => &[(0, "Low"), (1, "Mid"), (2, "High")],
         Effect::ParametricEq { .. } => &[
@@ -449,133 +471,67 @@ pub fn automatable_params(effect: Effect) -> &'static [(u8, &'static str)] {
         Effect::Filter { .. } => &[(0, "Cutoff"), (1, "Resonance"), (2, "Wet")],
         Effect::Reverb { .. } => &[(0, "Wet"), (1, "Damping")],
         Effect::Delay { .. } => &[(0, "Wet"), (1, "Feedback")],
+        Effect::Plugin(_) => &[],
     }
 }
 
-pub fn apply_param_override(effect: Effect, param: u8, norm: f32) -> Effect {
+pub fn apply_param_override(effect: &mut Effect, param: u8, norm: f32) {
     let n = norm.clamp(0., 1.);
     match effect {
-        Effect::Eq {
-            mut low,
-            mut mid,
-            mut high,
-        } => {
+        Effect::Eq { low, mid, high } => {
             let db_val = ((n * 36.) - 18.).round().clamp(-18., 18.) as i8;
             match param {
-                0 => low = db_val,
-                1 => mid = db_val,
-                2 => high = db_val,
+                0 => *low = db_val,
+                1 => *mid = db_val,
+                2 => *high = db_val,
                 _ => {}
             }
-            Effect::Eq { low, mid, high }
         }
-        Effect::ParametricEq { mut bands } => {
+        Effect::ParametricEq { bands } => {
             if let Some(band) = bands.get_mut(usize::from(param)) {
                 band.gain_db = ((n * 36.) - 18.).round().clamp(-18., 18.) as i8;
             }
-            Effect::ParametricEq { bands }
         }
         Effect::Compressor {
-            mut threshold,
-            ratio,
-            attack,
-            release,
-            mut makeup,
-            sidechain,
-        } => {
-            match param {
-                0 => threshold = ((n * 60.) - 60.).round().clamp(-60., 0.) as i8,
-                1 => makeup = (n * 18.).round().clamp(0., 18.) as u8,
-                _ => {}
-            }
-            Effect::Compressor {
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup,
-                sidechain,
-            }
-        }
+            threshold, makeup, ..
+        } => match param {
+            0 => *threshold = ((n * 60.) - 60.).round().clamp(-60., 0.) as i8,
+            1 => *makeup = (n * 18.).round().clamp(0., 18.) as u8,
+            _ => {}
+        },
         Effect::Saturator {
-            mut drive,
-            mut tone,
-            output,
-            mut mix,
-        } => {
-            match param {
-                0 => drive = (n * 100.).round().clamp(0., 100.) as u8,
-                1 => tone = ((n * 200.) - 100.).round().clamp(-100., 100.) as i8,
-                2 => mix = (n * 100.).round().clamp(0., 100.) as u8,
-                _ => {}
-            }
-            Effect::Saturator {
-                drive,
-                tone,
-                output,
-                mix,
-            }
-        }
+            drive, tone, mix, ..
+        } => match param {
+            0 => *drive = (n * 100.).round().clamp(0., 100.) as u8,
+            1 => *tone = ((n * 200.) - 100.).round().clamp(-100., 100.) as i8,
+            2 => *mix = (n * 100.).round().clamp(0., 100.) as u8,
+            _ => {}
+        },
         Effect::Filter {
-            mode,
-            mut cutoff,
-            mut resonance,
-            drive,
-            mut mix,
-        } => {
-            match param {
-                0 => {
-                    let hz = 40. * (18_500f32 / 40.).powf(n);
-                    cutoff = hz.round().clamp(40., 18_500.) as u16;
-                }
-                1 => resonance = (n * 90.).round().clamp(0., 90.) as u8,
-                2 => mix = (n * 100.).round().clamp(0., 100.) as u8,
-                _ => {}
+            cutoff,
+            resonance,
+            mix,
+            ..
+        } => match param {
+            0 => {
+                let hz = 40. * (18_500f32 / 40.).powf(n);
+                *cutoff = hz.round().clamp(40., 18_500.) as u16;
             }
-            Effect::Filter {
-                mode,
-                cutoff,
-                resonance,
-                drive,
-                mix,
-            }
-        }
-        Effect::Reverb {
-            decay,
-            mut damping,
-            mut mix,
-        } => {
-            match param {
-                0 => mix = (n * 100.).round().clamp(0., 100.) as u8,
-                1 => damping = (n * 100.).round().clamp(0., 100.) as u8,
-                _ => {}
-            }
-            Effect::Reverb {
-                decay,
-                damping,
-                mix,
-            }
-        }
-        Effect::Delay {
-            time,
-            mut feedback,
-            mut mix,
-            sync,
-            steps,
-        } => {
-            match param {
-                0 => mix = (n * 100.).round().clamp(0., 100.) as u8,
-                1 => feedback = (n * 85.).round().clamp(0., 85.) as u8,
-                _ => {}
-            }
-            Effect::Delay {
-                time,
-                feedback,
-                mix,
-                sync,
-                steps,
-            }
-        }
+            1 => *resonance = (n * 90.).round().clamp(0., 90.) as u8,
+            2 => *mix = (n * 100.).round().clamp(0., 100.) as u8,
+            _ => {}
+        },
+        Effect::Reverb { damping, mix, .. } => match param {
+            0 => *mix = (n * 100.).round().clamp(0., 100.) as u8,
+            1 => *damping = (n * 100.).round().clamp(0., 100.) as u8,
+            _ => {}
+        },
+        Effect::Delay { feedback, mix, .. } => match param {
+            0 => *mix = (n * 100.).round().clamp(0., 100.) as u8,
+            1 => *feedback = (n * 85.).round().clamp(0., 85.) as u8,
+            _ => {}
+        },
+        Effect::Plugin(_) => {}
     }
 }
 
@@ -622,9 +578,9 @@ impl Chain {
             return;
         }
         for slot in self.slots.iter().filter(|s| !s.bypass) {
-            match slot.effect {
-                Effect::Eq { low, mid, high } => eq(frames, [low, mid, high]),
-                Effect::ParametricEq { bands } => parametric_eq(frames, &bands),
+            match &slot.effect {
+                Effect::Eq { low, mid, high } => eq(frames, [*low, *mid, *high]),
+                Effect::ParametricEq { bands } => parametric_eq(frames, bands),
                 Effect::Compressor {
                     threshold,
                     ratio,
@@ -634,31 +590,31 @@ impl Chain {
                     sidechain: use_sc,
                 } => compress(
                     frames,
-                    if use_sc { sidechain } else { None },
-                    threshold,
-                    ratio,
-                    attack,
-                    release,
-                    makeup,
+                    if *use_sc { sidechain } else { None },
+                    *threshold,
+                    *ratio,
+                    *attack,
+                    *release,
+                    *makeup,
                 ),
                 Effect::Saturator {
                     drive,
                     tone,
                     output,
                     mix,
-                } => saturate(frames, drive, tone, output, mix),
+                } => saturate(frames, *drive, *tone, *output, *mix),
                 Effect::Filter {
                     mode,
                     cutoff,
                     resonance,
                     drive,
                     mix,
-                } => insert_filter(frames, mode, cutoff, resonance, drive, mix),
+                } => insert_filter(frames, *mode, *cutoff, *resonance, *drive, *mix),
                 Effect::Reverb {
                     decay,
                     damping,
                     mix,
-                } => reverb(frames, decay, damping, mix),
+                } => reverb(frames, *decay, *damping, *mix),
                 Effect::Delay {
                     time,
                     feedback,
@@ -666,8 +622,11 @@ impl Chain {
                     sync,
                     steps,
                 } => {
-                    let length = delay_frames(bpm, time, sync, steps);
-                    delay(frames, length, feedback, mix);
+                    let length = delay_frames(bpm, *time, *sync, *steps);
+                    delay(frames, length, *feedback, *mix);
+                }
+                Effect::Plugin(_) => {
+                    // Offline plugin processing runs through process_with_plugins in Song::mix_inner.
                 }
             }
         }
@@ -1080,7 +1039,8 @@ impl ChainState {
                 | EffectKind::ParametricEq
                 | EffectKind::Compressor
                 | EffectKind::Saturator
-                | EffectKind::Filter => {}
+                | EffectKind::Filter
+                | EffectKind::Plugin => {}
             }
         }
         state
@@ -1162,6 +1122,25 @@ impl ChainState {
         sidechain: Option<&[Frame]>,
         slot_overrides: &[(usize, u8, f32)],
     ) {
+        self.process_block_with_plugins(
+            chain,
+            bpm,
+            frames,
+            sidechain,
+            slot_overrides,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn process_block_with_plugins(
+        &mut self,
+        chain: &Chain,
+        bpm: u16,
+        frames: &mut [Frame],
+        sidechain: Option<&[Frame]>,
+        slot_overrides: &[(usize, u8, f32)],
+        mut plugin_cb: impl FnMut(usize, &crate::plugin::PluginSpec, &mut [Frame]),
+    ) {
         if chain.bypass || frames.is_empty() {
             return;
         }
@@ -1169,17 +1148,33 @@ impl ChainState {
             if slot.bypass {
                 continue;
             }
-            let mut eff = slot.effect;
-            for &(s_idx, param, val) in slot_overrides {
-                if s_idx == i {
-                    eff = apply_param_override(eff, param, val);
-                }
-            }
-            match eff {
+            match &slot.effect {
                 Effect::Eq { low, mid, high } => {
+                    let (mut low, mut mid, mut high) = (*low, *mid, *high);
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i {
+                            let db_val =
+                                ((val.clamp(0., 1.) * 36.) - 18.).round().clamp(-18., 18.) as i8;
+                            match param {
+                                0 => low = db_val,
+                                1 => mid = db_val,
+                                2 => high = db_val,
+                                _ => {}
+                            }
+                        }
+                    }
                     self.eq[i].process_block(frames, [low, mid, high]);
                 }
                 Effect::ParametricEq { bands } => {
+                    let mut bands = *bands;
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i
+                            && let Some(band) = bands.get_mut(usize::from(param))
+                        {
+                            band.gain_db =
+                                ((val.clamp(0., 1.) * 36.) - 18.).round().clamp(-18., 18.) as i8;
+                        }
+                    }
                     self.peq[i].process_block(frames, &bands);
                 }
                 Effect::Compressor {
@@ -1190,9 +1185,20 @@ impl ChainState {
                     makeup,
                     sidechain: use_sc,
                 } => {
-                    let key = if use_sc { sidechain } else { None };
+                    let (mut threshold, mut makeup) = (*threshold, *makeup);
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i {
+                            let n = val.clamp(0., 1.);
+                            match param {
+                                0 => threshold = ((n * 60.) - 60.).round().clamp(-60., 0.) as i8,
+                                1 => makeup = (n * 18.).round().clamp(0., 18.) as u8,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let key = if *use_sc { sidechain } else { None };
                     self.comp[i].process_block_with_key(
-                        frames, key, threshold, ratio, attack, release, makeup,
+                        frames, key, threshold, *ratio, *attack, *release, makeup,
                     );
                 }
                 Effect::Saturator {
@@ -1201,7 +1207,19 @@ impl ChainState {
                     output,
                     mix,
                 } => {
-                    self.sat[i].process_block(frames, drive, tone, output, mix);
+                    let (mut drive, mut tone, mut mix) = (*drive, *tone, *mix);
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i {
+                            let n = val.clamp(0., 1.);
+                            match param {
+                                0 => drive = (n * 100.).round().clamp(0., 100.) as u8,
+                                1 => tone = ((n * 200.) - 100.).round().clamp(-100., 100.) as i8,
+                                2 => mix = (n * 100.).round().clamp(0., 100.) as u8,
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.sat[i].process_block(frames, drive, tone, *output, mix);
                 }
                 Effect::Filter {
                     mode,
@@ -1210,15 +1228,41 @@ impl ChainState {
                     drive,
                     mix,
                 } => {
-                    self.flt[i].process_block(frames, mode, cutoff, resonance, drive, mix);
+                    let (mut cutoff, mut resonance, mut mix) = (*cutoff, *resonance, *mix);
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i {
+                            let n = val.clamp(0., 1.);
+                            match param {
+                                0 => {
+                                    let hz = 40. * (18_500f32 / 40.).powf(n);
+                                    cutoff = hz.round().clamp(40., 18_500.) as u16;
+                                }
+                                1 => resonance = (n * 90.).round().clamp(0., 90.) as u8,
+                                2 => mix = (n * 100.).round().clamp(0., 100.) as u8,
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.flt[i].process_block(frames, *mode, cutoff, resonance, *drive, mix);
                 }
                 Effect::Reverb {
                     decay,
                     damping,
                     mix,
                 } => {
+                    let (mut damping, mut mix) = (*damping, *mix);
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i {
+                            let n = val.clamp(0., 1.);
+                            match param {
+                                0 => mix = (n * 100.).round().clamp(0., 100.) as u8,
+                                1 => damping = (n * 100.).round().clamp(0., 100.) as u8,
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some(rev) = &mut self.reverbs[i] {
-                        rev.process_block(frames, decay, damping, mix);
+                        rev.process_block(frames, *decay, damping, mix);
                     }
                 }
                 Effect::Delay {
@@ -1228,10 +1272,24 @@ impl ChainState {
                     sync,
                     steps,
                 } => {
+                    let (mut feedback, mut mix) = (*feedback, *mix);
+                    for &(s_idx, param, val) in slot_overrides {
+                        if s_idx == i {
+                            let n = val.clamp(0., 1.);
+                            match param {
+                                0 => mix = (n * 100.).round().clamp(0., 100.) as u8,
+                                1 => feedback = (n * 85.).round().clamp(0., 85.) as u8,
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some(del) = &mut self.delays[i] {
-                        let length = delay_frames(bpm, time, sync, steps);
+                        let length = delay_frames(bpm, *time, *sync, *steps);
                         del.process_block(frames, length, feedback, mix);
                     }
+                }
+                Effect::Plugin(spec) => {
+                    plugin_cb(i, spec, frames);
                 }
             }
         }

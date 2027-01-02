@@ -55,17 +55,30 @@ For the docked browser sidebar, use `--browser /path/to/test-folder --screenshot
 For the 128-note Piano Roll view, use `--pianoroll --screenshot target/pianoroll.png`
 (or `--pianoroll pan` to open directly on the per-note Pan lane).
 Use synthetic WAV files and inspect the output for private path information.
-For the audio settings modal, use `--audio --screenshot target/audio.png`.
-For a mixer or synth comparison, run the dry benchmark above, then repeat with
+For the audio settings modal, use `--audio --screenshot target/audio.png`
+(or `--plugins --screenshot target/plugins.png` for the **Plugins** tab).
+For the beat slicer or WSOLA stretched playlist demo, use
+`--slicer --screenshot target/slicer.png` or
+`--stretch --screenshot target/stretch.png`.
+To build both the desktop app and out-of-process worker, use
+`cargo build --release --locked -p oxyloops-desktop -p oxyloops-plugin-worker`,
+and syntax-check the optional C99 CLAP adapter template with
+`cc -std=c99 -Wall -Wextra -fsyntax-only extras/clap-bridge/oxyloops_clap_bridge.c`.
+For a mixer, synth, slicer or stretch comparison, run the dry benchmark above,
+then repeat with
 `cargo run --release -p oxyloops-song --example render_timing -- --effects`,
 `cargo run --release -p oxyloops-song --example render_timing -- --synth`,
-`cargo run --release -p oxyloops-song --example render_timing -- --mixer` and
-`cargo run --release -p oxyloops-song --example render_timing -- --audio-clips`.
+`cargo run --release -p oxyloops-song --example render_timing -- --mixer`,
+`cargo run --release -p oxyloops-song --example render_timing -- --audio-clips`,
+`cargo run --release -p oxyloops-song --example render_timing -- --slicer` and
+`cargo run --release -p oxyloops-song --example render_timing -- --stretch`.
 `--effects` enables the four classic processors on the master, `--synth` swaps
 the melodic starter slots to the 3-Osc Synth, `--mixer` exercises a Drum
 Bus, Reverb send, soloed sidechain compression, 7-band Parametric EQ,
-Saturator, Filter and automation clips, and `--audio-clips` adds two stereo
-long audio clips routed through mixer tracks; all modes also measure 1,000 live
-256-frame blocks (~5.33 s of audio) against the 5,333 µs block budget. Report
-the measured project length and distinguish render time and callback DSP load
-from device latency.
+Saturator, Filter and automation clips, `--audio-clips` adds two stereo
+long audio clips routed through mixer tracks, `--slicer` slices a synthetic
+break and triggers slice notes, and `--stretch` renders WSOLA time-stretched
+and pitch-shifted audio clips; all modes also measure 1,000 live 256-frame
+blocks (~5.33 s of audio) against the 5,333 µs block budget. Report the
+measured project length and distinguish render time and callback DSP load from
+device latency.
