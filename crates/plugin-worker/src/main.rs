@@ -8,6 +8,11 @@
 //! - `org.oxyloops.bridge.crash-test` (CLAP Effect): exits code 42 when param 0 > 0.5
 //!   so integration tests verify real subprocess crash isolation.
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use oxyloops_song::plugin::{
     IPC_VERSION, IpcMessage, PluginDescriptor, PluginFormat, PluginKind, PluginNoteEvent,
     PluginParam, PluginSpec, read_frame, write_frame,
@@ -439,6 +444,13 @@ fn create_instance(spec: &PluginSpec, rate: f32) -> Result<Instance, String> {
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("oxyloops-plugin-worker {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());

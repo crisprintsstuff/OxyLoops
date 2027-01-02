@@ -4,8 +4,13 @@ resolver = "3"
 default-members = ["crates/desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/crisprintsstuff/OxyLoops"
+homepage = "https://github.com/crisprintsstuff/OxyLoops"
+description = "Clean-room digital audio workstation in safe Rust"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -13,3 +18,7 @@ unsafe_code = "forbid"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[profile.dist]
+inherits = "release"
+strip = true

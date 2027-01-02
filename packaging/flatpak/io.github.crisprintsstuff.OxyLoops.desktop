@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OxyLoops
+GenericName=Digital Audio Workstation
+Comment=Clean-room pattern sequencer, sampler, synth, and mixer
+Exec=oxyloops %f
+Icon=io.github.crisprintsstuff.OxyLoops
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Sequencer;
+StartupWMClass=oxyloops

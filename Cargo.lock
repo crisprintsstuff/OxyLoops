@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "oxyloops-desktop"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cpal",
  "eframe",
@@ -2387,18 +2387,18 @@ dependencies = [
 
 [[package]]
 name = "oxyloops-engine"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "oxyloops-plugin-worker"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "oxyloops-song",
 ]
 
 [[package]]
 name = "oxyloops-song"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "crc32fast",
@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "oxyloops-web"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "oxyloops-engine",
  "wasm-bindgen",

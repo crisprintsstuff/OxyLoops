@@ -221,4 +221,21 @@ adding zero new external Rust crate dependencies and preserving
   duration/pitch/live parity, `OXYP v1` framing/dry-input preservation, real
   subprocess crash isolation (exit code `42`), and desktop UI workflows.
 
+## Release packaging and artwork (v0.0.1)
+
+- Original OxyLoops application icons (`packaging/icons/oxyloops.png`,
+  `oxyloops-{16..512}.png`, `oxyloops.ico`) were generated programmatically
+  with Python Pillow from the project's own `#101116` / `#1B1D25` / `#30333F`
+  palette and six-bar `#C2F77F` waveform mark (`[4, 9, 14, 6, 11, 4]` from
+  `web/index.html` and `crates/desktop/src/ui.rs`). No third-party icon assets
+  were used.
+- OxyLoops is dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`,
+  `LICENSE-APACHE`), matching `OxyBrush`, `OxyBrush-Beta`, and `OxyStudio`.
+- `LICENSE-FONTS` reproduces the verbatim license notices for the fonts bundled
+  by `eframe 0.31.1` / `epaint_default_fonts 0.31.1` (`Hack-Regular`,
+  `Ubuntu-Light`, `NotoEmoji-Regular`, and `emoji-icon-font`).
+- Release packaging (`packaging/` and `.github/workflows/release.yml`) adapts
+  the suite's existing Inno Setup, universal macOS DMG, portable Linux tarball,
+  Flatpak, and SHA-256 verification flow with no new Rust dependencies.
+
 

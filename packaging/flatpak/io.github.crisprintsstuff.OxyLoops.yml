@@ -1,0 +1,54 @@
+app-id: io.github.crisprintsstuff.OxyLoops
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: oxyloops
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=x11
+  - --socket=pulseaudio
+  - --device=dri
+modules:
+  - name: oxyloops
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 oxyloops /app/bin/oxyloops
+      - install -Dm755 oxyloops-plugin-worker /app/bin/oxyloops-plugin-worker
+      - install -Dm644 io.github.crisprintsstuff.OxyLoops.desktop /app/share/applications/io.github.crisprintsstuff.OxyLoops.desktop
+      - install -Dm644 io.github.crisprintsstuff.OxyLoops.metainfo.xml /app/share/metainfo/io.github.crisprintsstuff.OxyLoops.metainfo.xml
+      - for s in 16 24 32 48 64 128 256 512; do install -Dm644 oxyloops-$s.png /app/share/icons/hicolor/${s}x${s}/apps/io.github.crisprintsstuff.OxyLoops.png; done
+      - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.crisprintsstuff.OxyLoops/LICENSE-MIT
+      - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.crisprintsstuff.OxyLoops/LICENSE-APACHE
+      - install -Dm644 LICENSE-FONTS /app/share/licenses/io.github.crisprintsstuff.OxyLoops/LICENSE-FONTS
+    sources:
+      - type: file
+        path: oxyloops
+      - type: file
+        path: oxyloops-plugin-worker
+      - type: file
+        path: io.github.crisprintsstuff.OxyLoops.desktop
+      - type: file
+        path: io.github.crisprintsstuff.OxyLoops.metainfo.xml
+      - type: file
+        path: ../../LICENSE-MIT
+      - type: file
+        path: ../../LICENSE-APACHE
+      - type: file
+        path: ../../LICENSE-FONTS
+      - type: file
+        path: ../icons/oxyloops-16.png
+      - type: file
+        path: ../icons/oxyloops-24.png
+      - type: file
+        path: ../icons/oxyloops-32.png
+      - type: file
+        path: ../icons/oxyloops-48.png
+      - type: file
+        path: ../icons/oxyloops-64.png
+      - type: file
+        path: ../icons/oxyloops-128.png
+      - type: file
+        path: ../icons/oxyloops-256.png
+      - type: file
+        path: ../icons/oxyloops-512.png
